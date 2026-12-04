@@ -107,7 +107,7 @@ light:
     # FastLED-internal. ESPHome's WS2812 driver expects the chip's native
     # GRB byte order, which is what these LEDs actually want on the wire.
     chipset: WS2812
-    rgb_order: GRB
+    channel_colors: GRB
     pin: GPIO14
     num_leds: 8
     default_transition_length: 200ms
@@ -153,17 +153,19 @@ font:
     id: font_lg
     size: 36
 
+# mipi_spi replaces the st7789v platform, which ESPHome removes in 2027.5.0.
+# Its built-in T-EMBED model carries the panel geometry (170x320, 35 px
+# column offset, BGR, inverted); only the pins differ on the CC1101 board.
+# 40MHz rather than the model's 80MHz default: the bus is shared with the
+# radio.
 display:
-  - platform: st7789v
+  - platform: mipi_spi
     id: lcd
-    model: CUSTOM
-    height: 320
-    width: 170
-    offset_height: 0
-    offset_width: 35
+    model: T-EMBED
     cs_pin: GPIO41
     dc_pin: GPIO16
     reset_pin: GPIO40
+    data_rate: 40MHz
     rotation: 90
     update_interval: 200ms
     lambda: |-
