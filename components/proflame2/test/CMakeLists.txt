@@ -28,7 +28,8 @@ target_compile_options(test_decode PRIVATE -Wall -Wextra -Wpedantic -Wshadow -Wc
 foreach(header
     core/application.h core/component.h core/defines.h core/gpio.h core/hal.h
     core/helpers.h core/log.h core/preferences.h
-    components/api/api_server.h components/button/button.h
+    components/api/api_server.h components/binary_sensor/binary_sensor.h
+    components/button/button.h
     components/climate/climate.h components/light/light_output.h
     components/light/light_state.h components/number/number.h
     components/sensor/sensor.h components/spi/spi.h

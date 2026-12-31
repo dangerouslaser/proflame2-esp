@@ -350,7 +350,6 @@ void ProFlame2UI::on_button_release_() {
     if (this->selected_ == Field::kPower) {
       const bool new_state = !this->parent_->current_state_.power;
       this->parent_->set_power(new_state);
-      this->parent_->queue_send();
       ESP_LOGI(TAG, "Toggle POWER → %s", new_state ? "ON" : "OFF");
       return;
     }
@@ -364,7 +363,6 @@ void ProFlame2UI::on_button_release_() {
               ? this->parent_->current_state_.secondary_flame
               : this->parent_->get_remembered_secondary_flame();
       this->parent_->set_secondary_flame(!base);
-      this->parent_->queue_send();
       ESP_LOGI(TAG, "Toggle SEC FLAME → %s", !base ? "ON" : "OFF");
       return;
     }
@@ -474,7 +472,6 @@ void ProFlame2UI::apply_delta_to_selected_(int direction) {
     default:
       return;
   }
-  this->parent_->queue_send();
 }
 
 const char *ProFlame2UI::field_label_(Field f) const {
@@ -680,6 +677,11 @@ void ProFlame2UI::draw_status_bar_(display::Display &it, int width) {
   const char *ha_text = ha_known ? (ha_ok ? "HA: connected" : "HA: offline")
                                  : "HA: ?";
   Color ha_color = ha_known ? (ha_ok ? kGreen : kRed) : kDim;
+  if (this->parent_->has_radio_problem()) {
+    // Commands aren't getting out; matters more than the HA link.
+    ha_text = "RADIO FAULT";
+    ha_color = kRed;
+  }
   it.printf(width - 4, 2, this->font_small_, ha_color,
             display::TextAlign::TOP_RIGHT, "%s", ha_text);
 
@@ -1365,7 +1367,7 @@ void ProFlame2UI::draw_info_(display::Display &it, int width, int height) {
 
   char ser_buf[16];
   std::snprintf(ser_buf, sizeof(ser_buf), "0x%06X",
-                this->parent_->get_serial_number());
+                static_cast<unsigned>(this->parent_->get_serial_number()));
   draw_row("Ser:", ser_buf, kAccent);
 
   uint8_t c1 = 0, d1 = 0, c2 = 0, d2 = 0;
@@ -1384,7 +1386,9 @@ void ProFlame2UI::draw_info_(display::Display &it, int width, int height) {
   const uint32_t up_h = (up_s % 86400) / 3600;
   const uint32_t up_m = (up_s % 3600) / 60;
   char up_buf[32];
-  std::snprintf(up_buf, sizeof(up_buf), "%ud %02uh %02um", up_d, up_h, up_m);
+  std::snprintf(up_buf, sizeof(up_buf), "%ud %02uh %02um",
+                static_cast<unsigned>(up_d), static_cast<unsigned>(up_h),
+                static_cast<unsigned>(up_m));
   draw_row("Up:", up_buf, kWhite);
 
   char build_buf[Application::BUILD_TIME_STR_SIZE] = {};
@@ -1465,7 +1469,8 @@ void ProFlame2UI::draw_learn_(display::Display &it, int width, int height) {
   if (this->font_small_ != nullptr &&
       cand.valid_packet_count > 0) {
     char line[64];
-    std::snprintf(line, sizeof(line), "serial: 0x%06X", cand.serial);
+    std::snprintf(line, sizeof(line), "serial: 0x%06X",
+                  static_cast<unsigned>(cand.serial));
     it.print(8, 64, this->font_small_, white, line);
     if (extended) {
       it.print(8, 84, this->font_small_, white, "extended remote");

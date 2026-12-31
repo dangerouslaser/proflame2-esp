@@ -8,6 +8,7 @@
 #include "esphome/core/gpio.h"
 #include "esphome/core/hal.h"
 #include "esphome/components/spi/spi.h"
+#include "esphome/components/binary_sensor/binary_sensor.h"
 #include "esphome/components/switch/switch.h"
 #include "esphome/components/light/light_state.h"
 #include "esphome/components/number/number.h"
@@ -40,7 +41,6 @@ struct ProFlame2RxPulse {
 struct ProFlame2Command {
   bool pilot_cpi;        // 0=IPI, 1=CPI
   uint8_t light_level;   // 0-6
-  bool thermostat;
   bool power;
 
   bool secondary_flame;
@@ -145,8 +145,12 @@ class ProFlame2Component : public Component,
   void set_light_level(uint8_t level);
   void set_aux_power(bool state);
   void set_secondary_flame(bool state);
-  void set_thermostat(bool state);
   void queue_send();
+  // True while commands can't reach the fireplace because of the radio.
+  bool has_radio_problem() const { return this->radio_problem_; }
+  void set_radio_problem_sensor(binary_sensor::BinarySensor *s) {
+    this->radio_problem_sensor_ = s;
+  }
   // False until the first loop() has pushed the restored state to the
   // entities. The light ignores its own boot-time writes until then.
   bool entities_synced() const { return this->entities_synced_; }
@@ -157,9 +161,6 @@ class ProFlame2Component : public Component,
   void set_aux_switch(switch_::Switch *sw) { this->aux_switch_ = sw; }
   void set_secondary_flame_switch(switch_::Switch *sw) {
     this->secondary_flame_switch_ = sw;
-  }
-  void set_thermostat_switch(switch_::Switch *sw) {
-    this->thermostat_switch_ = sw;
   }
 
   // Number components for levels
@@ -294,10 +295,6 @@ class ProFlame2Component : public Component,
     d2 = this->ecc_d2_;
   }
 
-  // DEBUG FUNCTIONS
-  void debug_minimal_tx();
-  void debug_check_config();
-
   // moved from protected for debugging in yaml
   void send_strobe(uint8_t strobe);
   void write_register(uint8_t reg, uint8_t value);
@@ -323,7 +320,6 @@ class ProFlame2Component : public Component,
   bool get_remembered_secondary_flame() const {
     return this->remembered_secondary_flame_;
   }
-  void transmit_command();
 
  protected:
   void reset_cc1101();
@@ -375,8 +371,17 @@ class ProFlame2Component : public Component,
   static uint32_t crc32_iso_(const uint8_t *data, size_t len);
 
   // Non-blocking TX state machine
-  void start_tx_(const uint8_t *data, size_t len);
+  void transmit_command_();
+  void start_tx_();
   void service_tx_();
+  void fill_tx_fifo_(size_t free);
+  void tx_failed_(const char *reason);
+
+  // Whether the chip answers and still has our transmit settings. Only
+  // meaningful in TX mode.
+  bool radio_ok_();
+  void check_idle_radio_();
+  void set_radio_problem_(bool problem);
 
   // Hardware pins
   GPIOPin *gdo0_pin_{nullptr};
@@ -459,7 +464,6 @@ class ProFlame2Component : public Component,
   switch_::Switch *pilot_switch_{nullptr};
   switch_::Switch *aux_switch_{nullptr};
   switch_::Switch *secondary_flame_switch_{nullptr};
-  switch_::Switch *thermostat_switch_{nullptr};
 
   number::Number *flame_number_{nullptr};
   number::Number *fan_number_{nullptr};
@@ -468,16 +472,14 @@ class ProFlame2Component : public Component,
 
   bool spi_ready_{false};
 
-  // buffer_dirty_: tracks whether current_state_ has unsent changes.
-  // Transmission is intentionally NOT triggered automatically on state changes —
-  // an explicit queue_send() call (Send button) is required to prevent accidental
-  // TX during rapid slider adjustments. Cleared together with send_pending_.
-  bool buffer_dirty_{false};
   bool send_pending_{false};
 
   // Timing
   uint32_t last_transmission_{0};
-  static const uint32_t MIN_TRANSMISSION_INTERVAL = 200;
+  static constexpr uint32_t MIN_TRANSMISSION_INTERVAL = 200;
+  static constexpr uint32_t FAILED_RETRY_INTERVAL = 5000;  // after 3 failures
+  static constexpr uint32_t UNDELIVERED_ON_LIMIT = 60000;
+  static constexpr uint32_t RADIO_CHECK_INTERVAL = 60000;
 
   // TX state
   enum TxState : uint8_t { TX_IDLE = 0, TX_RUNNING = 1, TX_ERROR = 2 };
@@ -485,6 +487,12 @@ class ProFlame2Component : public Component,
   ProFlame2Command tx_command_{};  // state encoded in the burst being sent
   std::function<void()> on_power_off_;
   bool on_sent_since_boot_{false};  // the last completed burst said ON
+  bool last_sent_on_{false};        // same, but remembered across reboots
+  uint8_t tx_failures_{0};          // in a row
+  uint32_t tx_failing_since_ms_{0};
+  uint32_t last_radio_check_ms_{0};
+  bool radio_problem_{false};
+  binary_sensor::BinarySensor *radio_problem_sensor_{nullptr};
   uint32_t resend_interval_ms_{0};
   static constexpr uint8_t TX_REPEAT_TARGET = 5;   // 5 repeats like the real remote
   // PKTLEN is one byte, so a burst can't exceed 255 bytes.
@@ -492,12 +500,6 @@ class ProFlame2Component : public Component,
   size_t tx_len_{0};
   size_t tx_pos_{0};
   uint32_t tx_start_ms_{0};
-  bool tx_pending_{false};
-
-  // Repeat handling
-  static constexpr uint16_t TX_REPEAT_GAP_MS = 2;  // tighter gap to keep repeats in one burst
-  uint8_t tx_repeat_left_{0};
-  uint32_t tx_next_repeat_ms_{0};
 };
 
 }  // namespace proflame2

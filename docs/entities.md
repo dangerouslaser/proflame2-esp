@@ -35,13 +35,18 @@ exposed):
 | `button.fireplace_confirm_pairing` | button | commit captured serial+ECC to NVS |
 | `button.fireplace_cancel_pairing` | button | abort the capture |
 
-## Diagnostic text-sensors
+## Diagnostic sensors
 
 | Entity | Type | Notes |
 |---|---|---|
 | `sensor.fireplace_serial_number` | text (diagnostic) | e.g. `0x320A02` |
 | `sensor.fireplace_ecc_constants` | text (diagnostic) | `c1=0x8 d1=0xE c2=0xB d2=0x7` |
 | `sensor.fireplace_pairing_source` | text (diagnostic) | `NVS (learned)` or `YAML` |
+| `binary_sensor.fireplace_radio_problem` | problem (diagnostic) | ON while commands can't reach the fireplace because the radio is dead, unpowered or not sending |
+
+`radio_problem` is worth a notification in HA: while it's ON, neither the
+thermostat nor the Power switch can control the fireplace. See
+[Radio Problem](troubleshooting.md#radio-problem).
 
 ## T-Embed-only
 

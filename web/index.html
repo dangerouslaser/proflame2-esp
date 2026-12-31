@@ -116,8 +116,8 @@
 
       <p class="hint">
         Same Improv-Wi-Fi handoff as the T-Embed build. Same credentials
-        below — both web-flash builds in a given CI run share an API key
-        and OTA password.
+        below — both web-flash builds in a given CI run share the same
+        credentials.
       </p>
     </section>
 
@@ -131,20 +131,12 @@
       <div class="key-box">
         <p class="key-label">
           <strong>Home Assistant API encryption key</strong>
-          <span class="key-sub">— paste this when HA prompts on adoption.</span>
+          <span class="key-sub">— paste this when HA prompts on adoption. Wireless updates from
+          ESPHome use the same key.</span>
         </p>
         <div class="key-display">
           <code id="api-key">__API_KEY__</code>
           <button type="button" class="copy-btn" data-target="api-key">Copy</button>
-        </div>
-
-        <p class="key-label" style="margin-top: 14px;">
-          <strong>OTA password</strong>
-          <span class="key-sub">— for OTA reflashing from the ESPHome dashboard.</span>
-        </p>
-        <div class="key-display">
-          <code id="ota-pw">__OTA_PASSWORD__</code>
-          <button type="button" class="copy-btn" data-target="ota-pw">Copy</button>
         </div>
 
         <p class="key-label" style="margin-top: 14px;">
@@ -162,8 +154,8 @@
           <summary>Why are these baked into the firmware?</summary>
           <p>
             Home Assistant's "Add ESPHome device" flow effectively requires
-            an encryption key, and the OTA password stops anyone on your
-            LAN from pushing arbitrary firmware. Both have to be set at
+            an encryption key, which also stops anyone else on your LAN from
+            pushing arbitrary firmware. These values have to be set at
             ESPHome compile time, and a static GitHub Pages site can't
             generate per-user binaries — so CI generates fresh values per
             build and stamps them in here.

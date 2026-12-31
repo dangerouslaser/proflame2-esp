@@ -20,6 +20,7 @@ from esphome.const import (
     CONF_CS_PIN,
     CONF_OUTPUT_ID,
     CONF_SENSOR,
+    DEVICE_CLASS_PROBLEM,
     ENTITY_CATEGORY_DIAGNOSTIC,
 )
 from esphome import pins
@@ -124,6 +125,7 @@ CONF_ECC_D2 = "d2"
 CONF_SERIAL_NUMBER_SENSOR = "serial_number_sensor"
 CONF_ECC_CONSTANTS_SENSOR = "ecc_constants_sensor"
 CONF_PAIRING_SOURCE_SENSOR = "pairing_source_sensor"
+CONF_RADIO_PROBLEM = "radio_problem"
 
 CONF_UI = "ui"
 CONF_DISPLAY = "display"
@@ -270,6 +272,10 @@ CONFIG_SCHEMA = cv.Schema(
             entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
             icon="mdi:database-search",
         ),
+        cv.Optional(CONF_RADIO_PROBLEM): binary_sensor.binary_sensor_schema(
+            device_class=DEVICE_CLASS_PROBLEM,
+            entity_category=ENTITY_CATEGORY_DIAGNOSTIC,
+        ),
     }
 ).extend(spi.spi_device_schema())
 
@@ -414,6 +420,9 @@ async def to_code(config):
     if CONF_PAIRING_SOURCE_SENSOR in config:
         ts = await text_sensor.new_text_sensor(config[CONF_PAIRING_SOURCE_SENSOR])
         cg.add(var.set_pairing_source_sensor(ts))
+    if CONF_RADIO_PROBLEM in config:
+        bs = await binary_sensor.new_binary_sensor(config[CONF_RADIO_PROBLEM])
+        cg.add(var.set_radio_problem_sensor(bs))
 
     # Heat-mode config entities (consumed by the climate). Registered before
     # the climate so we can hand the references in at climate construction.

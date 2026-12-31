@@ -43,6 +43,9 @@ struct Radio {
   // reset leaves the underflow state.
   bool underflow_next = false;
   bool underflow = false;
+  // No power or no wiring: writes go nowhere and every read returns `floating`.
+  bool absent = false;
+  uint8_t floating = 0x00;
   int resets = 0;
   std::vector<std::vector<uint8_t>> sent;  // completed bursts
 
@@ -52,10 +55,20 @@ struct Radio {
   std::map<uint8_t, uint8_t> regs;
   std::vector<uint8_t> frame;
 
+  // A brief loss of power: the chip answers again, but has forgotten its setup.
+  void brownout() {
+    regs.clear();
+    burst.clear();
+    fifo = 0;
+    transmitting = underflow = false;
+  }
+
   void select() { frame.clear(); }
   void write(uint8_t b) { frame.push_back(b); }
   uint8_t read() {
+    if (absent) return floating;
     const uint8_t cmd = frame.empty() ? 0 : frame[0];
+    if (cmd == (0x31 | 0xC0)) return 0x14;  // VERSION
     if (cmd == (0x35 | 0xC0)) return underflow ? 0x16 : transmitting ? 0x13 : 0x01;
     if (cmd == (0x3A | 0xC0)) {
       if (transmitting && underflow_next) {
@@ -77,13 +90,13 @@ struct Radio {
     return regs[cmd & 0x3F];
   }
   void deselect() {
-    if (frame.empty()) return;
+    if (frame.empty() || absent) return;
     const uint8_t cmd = frame[0];
     if (cmd == 0x7F) {
       burst.insert(burst.end(), frame.begin() + 1, frame.end());
       fifo += frame.size() - 1;
     } else if (frame.size() == 1) {
-      if (cmd == 0x30) { resets++; stuck = false; }                  // SRES
+      if (cmd == 0x30) { resets++; stuck = false; regs.clear(); }    // SRES
       if (cmd == 0x35) transmitting = !underflow;                    // STX
       if (cmd == 0x36 || cmd == 0x30) transmitting = false;          // SIDLE
       if (cmd == 0x3B || cmd == 0x30) {                              // SFTX
@@ -248,6 +261,12 @@ struct Sensor {
   float get_state() const { return state; }
 };
 }  // namespace sensor
+namespace binary_sensor {
+struct BinarySensor {
+  bool state = false;
+  void publish_state(bool s) { state = s; }
+};
+}  // namespace binary_sensor
 namespace button {
 class Button {
  public:

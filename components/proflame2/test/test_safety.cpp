@@ -62,6 +62,7 @@ struct Device {
   ProFlame2Light light_out;
   light::LightState light{&light_out};
   sensor::Sensor temperature;
+  binary_sensor::BinarySensor problem;
   InternalGPIOPin gdo0;
 
   explicit Device(std::optional<climate::ClimateDeviceRestoreState> saved = {}) {
@@ -72,6 +73,7 @@ struct Device {
     radio.set_flame_number(&flame);
     radio.set_fan_number(&fan);
     radio.set_light_state(&light);
+    radio.set_radio_problem_sensor(&problem);
     power.set_parent(&radio);
     secondary.set_parent(&radio);
     flame.set_parent(&radio);
@@ -209,6 +211,97 @@ static void test_underflow_is_flushed() {
   CHECK(!stub::radio.underflow);  // the TX flush itself, before any reset
   d.run(3000);
   CHECK(!sent().back().power());
+}
+
+static void test_dead_radio_is_noticed() {
+  // Broken wiring reads as all zeros or all ones, depending on the board.
+  for (uint8_t floating : {uint8_t{0x00}, uint8_t{0xFF}}) {
+    factory_reset();
+    {
+      Device d;
+      d.power.write_state(true);
+      d.run(2000);
+      CHECK(sent_count() == 1);
+      stub::radio.absent = true;
+      stub::radio.floating = floating;
+      d.power.write_state(false);
+      d.run(10000);
+      CHECK(d.radio.warning);
+      CHECK(d.problem.state);
+      global_preferences->sync();
+    }
+    {
+      stub::ram = stub::flash;
+      Device d;  // rebooted, still broken
+      d.run(1000);
+      CHECK(d.power.state);  // OFF never went out, so the burner may be lit
+      CHECK(d.problem.state);
+      d.power.write_state(false);
+      d.run(3600000);
+      stub::radio.absent = false;
+      d.run(6000);
+      CHECK(sent_count() == 2 && !sent().back().power());
+      CHECK(!d.problem.state && !d.radio.warning);
+    }
+  }
+}
+
+static void test_brownout_is_repaired() {
+  // Before a command: the settings must be back before anything is sent.
+  factory_reset();
+  Device d;
+  d.run(1000);
+  stub::radio.brownout();
+  d.power.write_state(true);
+  d.run(3000);
+  CHECK(sent_count() == 1 && sent().back().power());
+  CHECK(stub::radio.regs[CC1101_FREQ1] == 0x1D);
+  // During a command: an idle chip with an empty FIFO isn't success.
+  const size_t n = sent_count();
+  d.power.write_state(false);
+  while (!stub::radio.transmitting) d.radio.loop();
+  stub::radio.brownout();
+  d.run(3000);
+  CHECK(sent_count() == n + 1 && !sent().back().power());
+  // While idle: repaired without waiting for the next command.
+  stub::radio.brownout();
+  d.run(61000);
+  CHECK(sent_count() == n + 1);
+  CHECK(stub::radio.regs[CC1101_FREQ1] == 0x1D);
+  CHECK(!d.problem.state);
+}
+
+static void test_undelivered_on_expires() {
+  factory_reset();
+  Device d;
+  d.run(1000);
+  stub::radio.absent = true;
+  d.temperature.publish_state(18);
+  d.heat(21);
+  d.run(30000);
+  CHECK(d.power.state);  // still trying
+  d.run(40000);
+  CHECK(!d.power.state);
+  CHECK(d.climate.mode == climate::CLIMATE_MODE_OFF);
+  // Wire reconnects much later: only OFF goes out.
+  d.run(3600000);
+  stub::radio.absent = false;
+  d.run(60000);
+  CHECK(sent_count() == 1 && !sent().back().power());
+
+  // A burner that was already lit is left alone, whatever change got stuck.
+  factory_reset();
+  Device e;
+  e.run(1000);
+  e.power.write_state(true);
+  e.run(2000);
+  stub::radio.absent = true;
+  e.flame.control(2);
+  e.run(300000);
+  CHECK(e.power.state);
+  stub::radio.absent = false;
+  e.run(6000);
+  CHECK(sent().back().power() && sent().back().flame() == 2);
 }
 
 static void test_thermostat_cycle() {
@@ -519,6 +612,9 @@ int main() {
       {"an OFF that never went out isn't recorded", test_failed_off_is_not_recorded},
       {"stuck radio is reset and OFF resent", test_stuck_radio_recovers},
       {"FIFO underflow is flushed and OFF resent", test_underflow_is_flushed},
+      {"dead radio is noticed", test_dead_radio_is_noticed},
+      {"brownout is repaired", test_brownout_is_repaired},
+      {"undelivered ON expires", test_undelivered_on_expires},
       {"thermostat cycle keeps user settings", test_thermostat_cycle},
       {"power OFF also stops the thermostat", test_power_off_stops_thermostat},
       {"unavailable sensor shuts down", test_unavailable_sensor_shuts_down},

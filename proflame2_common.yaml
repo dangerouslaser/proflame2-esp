@@ -75,6 +75,10 @@ proflame2:
     name: "ECC Constants"
   pairing_source_sensor:
     name: "Pairing Source"
+  # On while the radio is dead or misconfigured, so commands can't reach the
+  # fireplace. Worth a notification automation in HA.
+  radio_problem:
+    name: "Radio Problem"
 
   # Persistent heat-mode behavior (applied each time the climate auto-activates
   # the burner). Tweak at runtime in HA — no reflash needed.

@@ -53,6 +53,7 @@ static const uint8_t CC1101_TEST1 = 0x2D;
 static const uint8_t CC1101_TEST0 = 0x2E;
 
 // Additional registers needed for TX state management
+static const uint8_t CC1101_VERSION = 0x31;    // Status register (read with 0xC0)
 static const uint8_t CC1101_MARCSTATE = 0x35;  // Status register (read with 0xC0)
 static const uint8_t CC1101_TXBYTES = 0x3A;    // Status register (read with 0xC0)
 static const uint8_t CC1101_PATABLE = 0x3E;    // PA table

@@ -97,8 +97,8 @@ bool ProFlame2Component::learn_confirm() {
            "Learned values committed: %s serial=0x%06X c1=0x%X d1=0x%X "
            "c2=0x%X d2=0x%X",
            this->is_extended_format() ? "extended" : "legacy",
-           this->serial_number_, this->ecc_c1_, this->ecc_d1_, this->ecc_c2_,
-           this->ecc_d2_);
+           static_cast<unsigned>(this->serial_number_), this->ecc_c1_,
+           this->ecc_d1_, this->ecc_c2_, this->ecc_d2_);
   return true;
 }
 
@@ -155,7 +155,7 @@ void ProFlame2Component::on_packet_decoded_(const DecodedPacket &p) {
              "First valid packet: serial=0x%06X cmd1=0x%02X cmd2=0x%02X "
              "→ c1=0x%X d1=0x%X c2=0x%X d2=0x%X "
              "(press a different button to validate ECC)",
-             p.serial, p.cmd1, p.cmd2, p.c1, p.d1, p.c2, p.d2);
+             static_cast<unsigned>(p.serial), p.cmd1, p.cmd2, p.c1, p.d1, p.c2, p.d2);
     return;
   }
 
@@ -166,7 +166,7 @@ void ProFlame2Component::on_packet_decoded_(const DecodedPacket &p) {
     // remote is in range or a stray decode landed.
     ESP_LOGW(TAG_LEARN,
              "Serial mismatch — restarting capture (was 0x%06X got 0x%06X)",
-             c.serial, p.serial);
+             static_cast<unsigned>(c.serial), static_cast<unsigned>(p.serial));
     seed_candidate_(c, p);
     return;
   }
@@ -219,7 +219,7 @@ void ProFlame2Component::on_packet_decoded_(const DecodedPacket &p) {
              "CONVERGED — awaiting user confirm: serial=0x%06X c1=0x%X "
              "d1=0x%X c2=0x%X d2=0x%X (validated across %u distinct cmd1, "
              "%u distinct cmd2)",
-             c.serial, c.c1, c.d1, c.c2, c.d2, c.cmd1.distinct,
+             static_cast<unsigned>(c.serial), c.c1, c.d1, c.c2, c.d2, c.cmd1.distinct,
              c.cmd2.distinct);
   }
 }
