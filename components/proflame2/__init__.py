@@ -111,6 +111,8 @@ CONF_HEAT_FAN_LEVEL = "heat_fan_level"
 CONF_HEAT_LIGHT_LEVEL = "heat_light_level"
 CONF_HEAT_SECONDARY_FLAME = "heat_secondary_flame"
 CONF_ECC_CONSTANTS = "ecc_constants"
+CONF_PACKET_FORMAT = "packet_format"
+CONF_RESEND_INTERVAL = "resend_interval"
 CONF_ECC_C1 = "c1"
 CONF_ECC_D1 = "d1"
 CONF_ECC_C2 = "c2"
@@ -225,6 +227,17 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_ANT_SW1_PIN): pins.gpio_output_pin_schema,
         cv.Optional(CONF_SERIAL_NUMBER, default=0x12345678): cv.hex_uint32_t,
         cv.Optional(CONF_ECC_CONSTANTS, default=ECC_DEFAULTS): ECC_SCHEMA,
+        # "extended" is for newer 10-word remotes, which ignore ecc_constants.
+        # Pairing detects the format and overrides this.
+        cv.Optional(CONF_PACKET_FORMAT, default="legacy"): cv.one_of(
+            "legacy", "extended", lower=True
+        ),
+        cv.Optional(CONF_RESEND_INTERVAL): cv.All(
+            cv.positive_time_period_milliseconds,
+            cv.Range(
+                min=cv.TimePeriod(minutes=1), max=cv.TimePeriod(minutes=60)
+            ),
+        ),
         cv.Optional(CONF_POWER): switch.switch_schema(ProFlame2PowerSwitch),
         cv.Optional(CONF_PILOT): switch.switch_schema(ProFlame2PilotSwitch),
         cv.Optional(CONF_AUX): switch.switch_schema(ProFlame2AuxSwitch),
@@ -317,6 +330,9 @@ async def to_code(config):
             ecc[CONF_ECC_D2],
         )
     )
+    cg.add(var.set_extended_format(config[CONF_PACKET_FORMAT] == "extended"))
+    if CONF_RESEND_INTERVAL in config:
+        cg.add(var.set_resend_interval(config[CONF_RESEND_INTERVAL]))
     
     # Configure GDO0 pin if provided
     if CONF_GDO0_PIN in config:

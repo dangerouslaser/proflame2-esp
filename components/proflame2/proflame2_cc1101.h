@@ -54,12 +54,14 @@ struct ProFlame2Command {
 struct ProFlame2LearnedState {
   static constexpr uint16_t kCurrentVersion = 1;
   static constexpr uint16_t kFlagValid = 0x0001;
+  static constexpr uint16_t kFlagExtended = 0x0002;  // 10-word remote; no ECC
 
   uint16_t version;
   uint16_t flags;
   uint32_t serial;          // 24-bit serial in low bits
   uint8_t  c1, d1, c2, d2;  // ECC constants, low 4 bits used
-  uint8_t  reserved[6];     // forward-compat slack
+  uint8_t  cmd1_extra;      // see cmd1_extra_
+  uint8_t  reserved[5];     // forward-compat slack
   uint32_t crc32;           // CRC-32/ISO-HDLC over all preceding bytes
 } __attribute__((packed));
 static_assert(sizeof(ProFlame2LearnedState) == 22,
@@ -117,6 +119,16 @@ class ProFlame2Component : public Component,
     this->ecc_c2_ = c2 & 0x0F;
     this->ecc_d2_ = d2 & 0x0F;
   }
+  // Newer remotes send a longer packet that also carries temperatures and has
+  // no per-remote constants. Pairing detects this by itself.
+  void set_extended_format(bool extended) {
+    this->format_ = extended ? PacketFormat::kExtended : PacketFormat::kLegacy;
+  }
+  bool is_extended_format() const { return this->format_ == PacketFormat::kExtended; }
+  // Repeat the last command this often while the burner is on; 0 = never. Some
+  // fireplaces shut down after an hour of silence. Only starts after an ON has
+  // been sent since boot, so a restored state can't relight anything.
+  void set_resend_interval(uint32_t ms) { this->resend_interval_ms_ = ms; }
 
   // Control methods
   // Always transmits, even when the cached state already matches: we get no
@@ -228,8 +240,10 @@ class ProFlame2Component : public Component,
   };
 
   struct LearnCandidate {
+    PacketFormat format{PacketFormat::kLegacy};
     uint32_t serial{0};
     uint8_t c1{0}, d1{0}, c2{0}, d2{0};
+    uint8_t cmd1_extra{0};
     uint8_t valid_packet_count{0};
     CmdHistory cmd1{};
     CmdHistory cmd2{};
@@ -307,8 +321,6 @@ class ProFlame2Component : public Component,
     return this->remembered_secondary_flame_;
   }
   void transmit_command();
-  void build_packet(uint8_t *packet);
-  void encode_manchester(uint8_t *input, uint8_t *output, size_t input_len);
 
  protected:
   void reset_cc1101();
@@ -318,9 +330,6 @@ class ProFlame2Component : public Component,
   // — FOCCFG, AGCCTRL2/1/0 — at envelope-detector values that the TX table
   // doesn't reset) so the next transmit is on a clean register set.
   void reinit_radio_();
-
-  uint8_t calculate_checksum(uint8_t cmd_byte, uint8_t c_const, uint8_t d_const);
-  uint8_t calculate_parity(uint16_t data);
 
   // NVS-backed learned-state load. Returns true if a valid blob was found and
   // its serial + ECC values applied (overriding YAML defaults).
@@ -356,8 +365,7 @@ class ProFlame2Component : public Component,
   // state. Every failure path must go through here.
   void learn_fail_();
   void on_packet_decoded_(const DecodedPacket &p);
-  bool save_learned_state_(uint32_t serial, uint8_t c1, uint8_t d1,
-                           uint8_t c2, uint8_t d2);
+  bool save_learned_state_(const LearnCandidate &c);
 
   // CRC-32/ISO-HDLC. Used by load_learned_state_ (validate) and
   // save_learned_state_ (stamp). Static so it has no `this` dependency.
@@ -384,6 +392,10 @@ class ProFlame2Component : public Component,
   uint8_t ecc_d1_{0x0E};
   uint8_t ecc_c2_{0x0B};
   uint8_t ecc_d2_{0x07};
+  PacketFormat format_{PacketFormat::kLegacy};
+  // Extended remotes only: cmd1 bit 3. Its meaning is unknown, so send back
+  // whatever the real remote had there.
+  uint8_t cmd1_extra_{0};
 
   // Resolved at setup() — distinguishes YAML-seeded values from values learned
   // on-device via the pairing flow and persisted to NVS. Enum is declared in
@@ -468,14 +480,17 @@ class ProFlame2Component : public Component,
   enum TxState : uint8_t { TX_IDLE = 0, TX_RUNNING = 1, TX_ERROR = 2 };
   TxState tx_state_{TX_IDLE};
   ProFlame2Command tx_command_{};  // state encoded in the burst being sent
-  uint8_t tx_buf_[160]{};
+  bool on_sent_since_boot_{false};  // the last completed burst said ON
+  uint32_t resend_interval_ms_{0};
+  static constexpr uint8_t TX_REPEAT_TARGET = 5;   // 5 repeats like the real remote
+  // PKTLEN is one byte, so a burst can't exceed 255 bytes.
+  uint8_t tx_buf_[TX_REPEAT_TARGET * (kExtendedPacketBytes + 1)]{};
   size_t tx_len_{0};
   size_t tx_pos_{0};
   uint32_t tx_start_ms_{0};
   bool tx_pending_{false};
 
   // Repeat handling
-  static constexpr uint8_t TX_REPEAT_TARGET = 5;   // 5 repeats like the real remote
   static constexpr uint16_t TX_REPEAT_GAP_MS = 2;  // tighter gap to keep repeats in one burst
   uint8_t tx_repeat_left_{0};
   uint32_t tx_next_repeat_ms_{0};

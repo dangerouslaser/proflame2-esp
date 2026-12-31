@@ -161,6 +161,14 @@ void ProFlame2Component::loop() {
     this->publish_entities_();
   }
 
+  if (this->resend_interval_ms_ != 0 && this->on_sent_since_boot_ &&
+      this->current_state_.power && !this->send_pending_ &&
+      this->tx_state_ == TX_IDLE && !this->rx_active_ &&
+      millis() - this->last_transmission_ >= this->resend_interval_ms_) {
+    ESP_LOGD(TAG, "Repeating the last command");
+    this->queue_send();
+  }
+
   if (this->send_pending_) {
     const uint32_t now = millis();
 
@@ -248,9 +256,17 @@ void ProFlame2Component::dump_config() {
                            : "YAML";
   ESP_LOGCONFIG(TAG, "  Serial Number: 0x%08X (%s)", this->serial_number_,
                 source);
-  ESP_LOGCONFIG(TAG, "  ECC: c1=0x%X d1=0x%X c2=0x%X d2=0x%X (%s)",
-                this->ecc_c1_, this->ecc_d1_, this->ecc_c2_, this->ecc_d2_,
-                source);
+  if (this->is_extended_format()) {
+    ESP_LOGCONFIG(TAG, "  Packet Format: extended (%s)", source);
+  } else {
+    ESP_LOGCONFIG(TAG, "  ECC: c1=0x%X d1=0x%X c2=0x%X d2=0x%X (%s)",
+                  this->ecc_c1_, this->ecc_d1_, this->ecc_c2_, this->ecc_d2_,
+                  source);
+  }
+  if (this->resend_interval_ms_ != 0) {
+    ESP_LOGCONFIG(TAG, "  Resend Interval: %u s",
+                  static_cast<unsigned>(this->resend_interval_ms_ / 1000));
+  }
   if (this->gdo0_pin_ != nullptr) {
     LOG_PIN("  GDO0 Pin: ", this->gdo0_pin_);
   }
@@ -402,28 +418,6 @@ void ProFlame2Component::set_radio_mode_(RadioMode mode) {
   ESP_LOGD(TAG, "CC1101 mode: %s", mode == RadioMode::kTx ? "TX" : "RX");
 }
 
-uint8_t ProFlame2Component::calculate_parity(uint16_t data) {
-  uint8_t ones = 0;
-  for (int i = 0; i < 9; i++) {
-    if (data & (1 << i)) {
-      ones++;
-    }
-  }
-  return ones & 1;
-}
-
-uint8_t ProFlame2Component::calculate_checksum(uint8_t cmd_byte, uint8_t c_const,
-                                               uint8_t d_const) {
-  uint8_t high_nibble = (cmd_byte >> 4) & 0x0F;
-  uint8_t low_nibble = cmd_byte & 0x0F;
-
-  uint8_t x = (c_const ^ (high_nibble << 1) ^ high_nibble ^ (low_nibble << 1)) &
-              0x0F;
-  uint8_t y = (d_const ^ high_nibble ^ low_nibble) & 0x0F;
-
-  return (x << 4) | y;
-}
-
 uint8_t ProFlame2Component::encode_cmd1_(const ProFlame2Command &s) {
   return (s.pilot_cpi ? 0x80 : 0x00) | ((s.light_level & 0x07) << 4) |
          (s.thermostat ? 0x02 : 0x00) | (s.power ? 0x01 : 0x00);
@@ -432,106 +426,6 @@ uint8_t ProFlame2Component::encode_cmd1_(const ProFlame2Command &s) {
 uint8_t ProFlame2Component::encode_cmd2_(const ProFlame2Command &s) {
   return (s.secondary_flame ? 0x80 : 0x00) | ((s.fan_level & 0x07) << 4) |
          (s.aux_power ? 0x08 : 0x00) | (s.flame_level & 0x07);
-}
-
-void ProFlame2Component::build_packet(uint8_t *packet) {
-  memset(packet, 0, 12);
-
-  uint8_t serial1 = (this->serial_number_ >> 16) & 0xFF;
-  uint8_t serial2 = (this->serial_number_ >> 8) & 0xFF;
-  uint8_t serial3 = this->serial_number_ & 0xFF;
-
-  uint8_t cmd1 = encode_cmd1_(this->current_state_);
-  uint8_t cmd2 = encode_cmd2_(this->current_state_);
-
-  // ECC algorithm:  X = (c ^ (hi<<1) ^ hi ^ (lo<<1)) & 0xF
-  //                 Y = (d ^ hi ^ lo) & 0xF
-  // (c, d) are per-remote/per-fireplace pairing constants — settable via the
-  // proflame2: ecc_constants: YAML block. See README "Pairing your remote"
-  // for how to derive them from rtl_433/OMG captures of your existing remote.
-  uint8_t checksum1 = this->calculate_checksum(cmd1, this->ecc_c1_, this->ecc_d1_);
-  uint8_t checksum2 = this->calculate_checksum(cmd2, this->ecc_c2_, this->ecc_d2_);
-
-  ESP_LOGD(TAG,
-           "CMD summary: serial bytes=%02X %02X %02X cmd1=0x%02X cmd2=0x%02X "
-           "err1=0x%02X err2=0x%02X",
-           serial1, serial2,
-           serial3, cmd1, cmd2, checksum1, checksum2);
-  ESP_LOGD(TAG, "Serial full: 0x%08X", this->serial_number_);
-
-  // Build 7 words, 13 bits each: S(1) + guard(1) + data(8) + pad(1) + parity(1) + end guard(1)
-  // pad bit is 1 only on the first word; parity is over data+pad.
-  uint16_t words[7];
-  auto make_word = [&](uint8_t data, bool pad_bit) -> uint16_t {
-    uint8_t parity =
-        this->calculate_parity(static_cast<uint16_t>(data) | (pad_bit ? 0x100 : 0x000));
-    uint16_t w = 0;
-    w |= (1 << 12);                                // sync 'S'
-    w |= (1 << 11);                                // start guard '1'
-    w |= (static_cast<uint16_t>(data) << 3);       // data bits
-    if (pad_bit) w |= (1 << 2);                    // pad bit
-    w |= (static_cast<uint16_t>(parity) << 1);     // parity bit
-    w |= 0x01;                                     // end guard '1'
-    return w;
-  };
-
-  words[0] = make_word(serial1, true);   // pad=1 on first word
-  words[1] = make_word(serial2, false);
-  words[2] = make_word(serial3, false);
-  words[3] = make_word(cmd1, false);
-  words[4] = make_word(cmd2, false);
-  words[5] = make_word(checksum1, false);
-  words[6] = make_word(checksum2, false);
-
-  int bit_index = 0;
-  for (int w = 0; w < 7; w++) {
-    for (int b = 12; b >= 0; b--) {
-      int byte_index = bit_index / 8;
-      int bit_offset = 7 - (bit_index % 8);
-      if (words[w] & (1 << b)) {
-        packet[byte_index] |= (1 << bit_offset);
-      }
-      bit_index++;
-    }
-  }
-}
-
-void ProFlame2Component::encode_manchester(uint8_t *input, uint8_t *output,
-                                           size_t input_bits) {
-  int out_index = 0;
-  memset(output, 0, 23);
-
-  for (size_t i = 0; i < input_bits; i++) {
-    int byte_index = i / 8;
-    int bit_offset = 7 - (i % 8);
-    bool bit = (input[byte_index] >> bit_offset) & 1;
-
-    bool is_sync = (i % 13) == 0;
-
-    int out_byte = out_index / 8;
-    int out_bit = 7 - (out_index % 8);
-
-    if (is_sync) {
-      output[out_byte] |= (1 << out_bit);
-      out_index++;
-      out_bit = 7 - (out_index % 8);
-      if (out_bit == 7) {
-        out_byte++;
-      }
-      output[out_byte] |= (1 << out_bit);
-    } else if (bit) {
-      output[out_byte] |= (1 << out_bit);
-      out_index++;
-    } else {
-      out_index++;
-      out_bit = 7 - (out_index % 8);
-      if (out_bit == 7) {
-        out_byte++;
-      }
-      output[out_byte] |= (1 << out_bit);
-    }
-    out_index++;
-  }
 }
 
 void ProFlame2Component::transmit_command() {
@@ -561,42 +455,35 @@ void ProFlame2Component::transmit_command() {
            this->current_state_.light_level, this->current_state_.aux_power,
            this->current_state_.secondary_flame);
 
-  uint8_t packet[12];
-  this->build_packet(packet);
+  PacketFields fields;
+  fields.format = this->format_;
+  fields.serial = this->serial_number_;
+  fields.cmd1 = encode_cmd1_(this->current_state_);
+  fields.cmd2 = encode_cmd2_(this->current_state_);
+  if (this->is_extended_format()) {
+    fields.cmd1 |= this->cmd1_extra_;
+  } else {
+    fields.c1 = this->ecc_c1_;
+    fields.d1 = this->ecc_d1_;
+    fields.c2 = this->ecc_c2_;
+    fields.d2 = this->ecc_d2_;
+  }
+  uint8_t encoded[kExtendedPacketBytes];
+  const size_t single_len = encode_packet(fields, encoded);
+  ESP_LOGD(TAG, "%s packet: serial=%06X cmd1=0x%02X cmd2=0x%02X",
+           this->is_extended_format() ? "Extended" : "Legacy",
+           static_cast<unsigned>(fields.serial), fields.cmd1, fields.cmd2);
 
-  ESP_LOGD(TAG,
-           "Raw packet (91 bits): %02X %02X %02X %02X %02X %02X %02X %02X %02X "
-           "%02X %02X %02X",
-           packet[0], packet[1], packet[2], packet[3], packet[4], packet[5],
-           packet[6], packet[7], packet[8], packet[9], packet[10], packet[11]);
-
-  uint8_t encoded[23];
-  this->encode_manchester(packet, encoded, 91);
-
-  ESP_LOGD(TAG, "Manchester encoded (182 bits = 23 bytes):");
-  ESP_LOGD(TAG, "  %02X %02X %02X %02X %02X %02X %02X %02X", encoded[0],
-           encoded[1], encoded[2], encoded[3], encoded[4], encoded[5],
-           encoded[6], encoded[7]);
-  ESP_LOGD(TAG, "  %02X %02X %02X %02X %02X %02X %02X %02X", encoded[8],
-           encoded[9], encoded[10], encoded[11], encoded[12], encoded[13],
-           encoded[14], encoded[15]);
-  ESP_LOGD(TAG, "  %02X %02X %02X %02X %02X %02X %02X", encoded[16],
-           encoded[17], encoded[18], encoded[19], encoded[20], encoded[21],
-           encoded[22]);
-
-  // Build one contiguous burst containing all repeats (rtl_433 sees one packet)
-  const size_t single_len = 23;
-  const size_t gap_len = 2;   // small zero gap (~6.7 ms at 2400 baud) between repeats
+  // One contiguous burst with all repeats, separated by silence. Together with
+  // each packet's own padding that is 18 chips (legacy) or 12 (extended, as
+  // the real remotes do).
+  const size_t gap_len = this->is_extended_format() ? 1 : 2;
   const size_t repeats = TX_REPEAT_TARGET;
   const size_t total_len = repeats * (single_len + gap_len);
-  if (total_len > sizeof(this->tx_buf_)) {
-    ESP_LOGE(TAG, "TX buffer too small for repeats: need %u bytes", static_cast<unsigned>(total_len));
-    return;
-  }
+  static_assert(sizeof(this->tx_buf_) <= 255, "PKTLEN is 8 bits");
+  memset(this->tx_buf_, 0, sizeof(this->tx_buf_));
   for (size_t r = 0; r < repeats; r++) {
-    uint8_t *dst = this->tx_buf_ + r * (single_len + gap_len);
-    memcpy(dst, encoded, single_len);
-    memset(dst + single_len, 0x00, gap_len);  // zero gap bytes between repeats
+    memcpy(this->tx_buf_ + r * (single_len + gap_len), encoded, single_len);
   }
   this->tx_len_ = total_len;
   this->tx_repeat_left_ = 0;  // handled by single contiguous burst
@@ -765,6 +652,7 @@ void ProFlame2Component::service_tx_() {
 
     ESP_LOGD(TAG, "TX complete (all repeats done)");
     this->persist_state_(this->tx_command_);
+    this->on_sent_since_boot_ = this->tx_command_.power;
     this->status_clear_warning();
 
     // If something changed while we were blasting repeats, send latest state
@@ -1098,10 +986,13 @@ bool ProFlame2Component::load_learned_state_() {
   this->ecc_d1_ = blob.d1 & 0x0F;
   this->ecc_c2_ = blob.c2 & 0x0F;
   this->ecc_d2_ = blob.d2 & 0x0F;
+  this->set_extended_format((blob.flags & ProFlame2LearnedState::kFlagExtended) != 0);
+  this->cmd1_extra_ = blob.cmd1_extra & 0x08;
   this->config_source_ = ConfigSource::kNvsLearned;
   ESP_LOGI(TAG,
-           "Loaded learned state from NVS: serial=0x%06X c1=0x%X d1=0x%X "
+           "Loaded learned state from NVS: %s serial=0x%06X c1=0x%X d1=0x%X "
            "c2=0x%X d2=0x%X",
+           this->is_extended_format() ? "extended" : "legacy",
            this->serial_number_, this->ecc_c1_, this->ecc_d1_, this->ecc_c2_,
            this->ecc_d2_);
   return true;
@@ -1195,8 +1086,9 @@ void ProFlame2Component::publish_diagnostic_sensors_() {
     this->serial_number_sensor_->publish_state(buf);
   }
   if (this->ecc_constants_sensor_ != nullptr) {
-    char buf[40];
-    snprintf(buf, sizeof(buf), "c1=0x%X d1=0x%X c2=0x%X d2=0x%X",
+    char buf[40] = "not used (extended remote)";
+    if (!this->is_extended_format())
+      snprintf(buf, sizeof(buf), "c1=0x%X d1=0x%X c2=0x%X d2=0x%X",
              this->ecc_c1_, this->ecc_d1_, this->ecc_c2_, this->ecc_d2_);
     this->ecc_constants_sensor_->publish_state(buf);
   }

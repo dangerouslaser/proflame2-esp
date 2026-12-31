@@ -28,6 +28,9 @@ RX is unavailable and you're stuck with the [SDR flow](pairing-sdr.md).
    distinct counts need to reach 2 before convergence. Watch for the
    per-axis hint at the end of each line.
 
+   *Extended remote?* If the log says "extended", skip this: a single button
+   press is enough.
+
    *Why both?* The OEM remote sends ~5 byte-identical repeats per press,
    so packet count alone is tautological. Diversity on both `cmd1` and
    `cmd2` is what validates the inversion formula against varying input;

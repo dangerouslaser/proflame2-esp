@@ -1371,8 +1371,12 @@ void ProFlame2UI::draw_info_(display::Display &it, int width, int height) {
   uint8_t c1 = 0, d1 = 0, c2 = 0, d2 = 0;
   this->parent_->get_ecc(c1, d1, c2, d2);
   char ecc_buf[32];
-  std::snprintf(ecc_buf, sizeof(ecc_buf), "c1=%X d1=%X c2=%X d2=%X",
-                c1, d1, c2, d2);
+  if (this->parent_->is_extended_format()) {
+    std::snprintf(ecc_buf, sizeof(ecc_buf), "extended remote");
+  } else {
+    std::snprintf(ecc_buf, sizeof(ecc_buf), "c1=%X d1=%X c2=%X d2=%X",
+                  c1, d1, c2, d2);
+  }
   draw_row("ECC:", ecc_buf, kAccent);
 
   const uint32_t up_s = millis() / 1000;
@@ -1418,13 +1422,16 @@ void ProFlame2UI::draw_learn_(display::Display &it, int width, int height) {
       cand.cmd1.distinct < ProFlame2Component::kLearnMinDistinctCmds;
   const bool need_more_cmd2 =
       cand.cmd2.distinct < ProFlame2Component::kLearnMinDistinctCmds;
+  const bool extended = cand.format == PacketFormat::kExtended;
   switch (state) {
     case LearnState::kListening:
       headline = "Press a button on the OEM remote";
       headline_color = white;
       break;
     case LearnState::kCapturing:
-      if (need_more_cmd1 && need_more_cmd2) {
+      if (extended) {
+        headline = "Press any button again";
+      } else if (need_more_cmd1 && need_more_cmd2) {
         headline = "Press more buttons (power AND flame)";
       } else if (need_more_cmd1) {
         headline = "Press POWER / LIGHT / PILOT";
@@ -1460,15 +1467,22 @@ void ProFlame2UI::draw_learn_(display::Display &it, int width, int height) {
     char line[64];
     std::snprintf(line, sizeof(line), "serial: 0x%06X", cand.serial);
     it.print(8, 64, this->font_small_, white, line);
-    std::snprintf(line, sizeof(line), "ECC: %X %X %X %X",
-                  cand.c1, cand.d1, cand.c2, cand.d2);
-    it.print(8, 84, this->font_small_, white, line);
-    std::snprintf(line, sizeof(line),
-                  "packets %u  cmd1 %u/%u  cmd2 %u/%u",
-                  cand.valid_packet_count, cand.cmd1.distinct,
-                  ProFlame2Component::kLearnMinDistinctCmds,
-                  cand.cmd2.distinct,
-                  ProFlame2Component::kLearnMinDistinctCmds);
+    if (extended) {
+      it.print(8, 84, this->font_small_, white, "extended remote");
+      std::snprintf(line, sizeof(line), "packets %u/%u",
+                    cand.valid_packet_count,
+                    ProFlame2Component::kLearnMinPackets);
+    } else {
+      std::snprintf(line, sizeof(line), "ECC: %X %X %X %X",
+                    cand.c1, cand.d1, cand.c2, cand.d2);
+      it.print(8, 84, this->font_small_, white, line);
+      std::snprintf(line, sizeof(line),
+                    "packets %u  cmd1 %u/%u  cmd2 %u/%u",
+                    cand.valid_packet_count, cand.cmd1.distinct,
+                    ProFlame2Component::kLearnMinDistinctCmds,
+                    cand.cmd2.distinct,
+                    ProFlame2Component::kLearnMinDistinctCmds);
+    }
     it.print(8, 104, this->font_small_, white, line);
   }
 

@@ -103,3 +103,23 @@ proflame2:
 Setters auto-transmit on every change — no manual "Send Commands" button is
 needed. The climate + heat-config entities and the diagnostic text-sensors are
 **additive** and ignored if you leave them out.
+
+## Optional settings
+
+| Option | Default | What it does |
+|---|---|---|
+| `packet_format` | `legacy` | Set to `extended` for a newer 10-word remote if you enter the serial by hand. `ecc_constants` is then ignored. Pairing detects the format and overrides this. |
+| `resend_interval` | off | Repeats the last command this often while the burner is on, from 1 to 60 min. |
+
+### Resend interval
+
+Some fireplaces reportedly shut down after 60 minutes without a signal. If yours
+does, `resend_interval: 10min` prevents it.
+
+**Leave it off otherwise.** The fireplace can't tell us it was turned off
+elsewhere, so if you switch it off with the OEM remote or a wall switch, the next
+repeat lights it again. Turn it off from Home Assistant or the device instead,
+which stops the repeats.
+
+After a reboot, repeats stay paused until the next command is sent, so a
+remembered state can't light the burner by itself.

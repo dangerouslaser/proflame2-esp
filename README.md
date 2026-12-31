@@ -117,6 +117,11 @@ much code / architecture we pulled from each:
   — original reverse engineering of the ProFlame 2 RF protocol. The serial
   and ECC pairing model, command-byte layout, and 5-repeat transmit pattern
   all came out of this work.
+- **[jeffgregx2/HACS-Proflame2](https://github.com/jeffgregx2/HACS-Proflame2)**
+  — worked out the 10-word format of newer "extended" remotes, including its
+  checksums, and documented it. Our support for those remotes is written from
+  that documentation. It's also worth a look as an alternative: a Home Assistant
+  integration that supports several radios.
 - **FCC ID `T99058402300`** — the OEM remote's filing has the protocol
   documentation that confirms baud rate, modulation, and frequency.
 - **[j2deen/proflame2-esp](https://github.com/j2deen/proflame2-esp)** —
