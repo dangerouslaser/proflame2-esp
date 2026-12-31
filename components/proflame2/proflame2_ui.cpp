@@ -435,8 +435,8 @@ void ProFlame2UI::apply_delta_to_selected_(int direction) {
 
   switch (this->selected_) {
     case Field::kPower:
-      // Clockwise = ON, counter-clockwise = OFF. Idempotent setters short-
-      // circuit if the state already matches, so this is safe to call always.
+      // Clockwise = ON, counter-clockwise = OFF. Always transmits; extra
+      // detents while a burst is going out collapse into one more.
       this->parent_->set_power(direction > 0);
       break;
     case Field::kSecondary:

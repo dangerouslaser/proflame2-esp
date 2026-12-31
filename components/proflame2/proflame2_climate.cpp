@@ -1,6 +1,7 @@
 #include "proflame2_climate.h"
 #include "esphome/core/defines.h"
 #include "esphome/core/log.h"
+#include "esphome/core/preferences.h"
 #ifdef USE_API
 #include "esphome/components/api/api_server.h"
 #endif
@@ -31,6 +32,10 @@ void ProFlame2Climate::set_sensor(sensor::Sensor *s) {
 }
 
 void ProFlame2Climate::setup() {
+  if (this->parent_ != nullptr) {
+    this->parent_->set_on_power_off([this]() { this->on_power_off_(); });
+  }
+
   // Fan modes: built-in OFF/LOW/MEDIUM/HIGH only. HA's HomeKit bridge only
   // surfaces a RotationSpeed slider on the climate accessory when fan_modes
   // intersect with HA's built-in [LOW, MIDDLE, MEDIUM, HIGH]; custom strings
@@ -190,7 +195,9 @@ void ProFlame2Climate::shut_down_() {
   this->heat_started_ = false;
 
   this->parent_->set_fan_level(0);
+  this->shutting_down_ = true;
   this->parent_->set_power(false);  // also clears light + secondary
+  this->shutting_down_ = false;
   // With power off these two only set the next-power-on preference.
   if (restore_light) {
     this->parent_->set_light_level(this->user_light_);
@@ -198,6 +205,20 @@ void ProFlame2Climate::shut_down_() {
   if (restore_secondary) {
     this->parent_->set_secondary_flame(this->user_secondary_);
   }
+}
+
+void ProFlame2Climate::on_power_off_() {
+  if (this->shutting_down_ || this->mode == climate::CLIMATE_MODE_OFF) {
+    return;
+  }
+  ESP_LOGI(TAG, "Power turned off; leaving HEAT mode");
+  this->mode = climate::CLIMATE_MODE_OFF;
+  this->action = climate::CLIMATE_ACTION_OFF;
+  this->shut_down_();
+  this->publish_state();
+  // publish_state() only buffers the mode. Without this, losing power within
+  // the next minute would bring HEAT back at boot.
+  global_preferences->sync();
 }
 
 void ProFlame2Climate::run_hysteresis_() {

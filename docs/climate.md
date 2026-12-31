@@ -121,6 +121,10 @@ Intentionally simple bang-bang thermostat:
   see [device-ui.md](device-ui.md#climate-editor).
 - **Hysteresis tick** is 5 s (climate `loop()` won't re-evaluate more often
   than that).
+- **Turning Power off** also switches the climate to OFF, however you do it (HA,
+  web page or the device), so the burner stays off until you choose HEAT again.
+  Between heating cycles the Power switch already reads off and tapping it would
+  turn it *on*, so switch the climate to OFF then instead.
 - **OFF mode**: the climate also drops fan + secondary along with power, so
   switching the climate to OFF is a clean stop.
 - **Your own light and secondary-flame settings** come back after a heat cycle.
