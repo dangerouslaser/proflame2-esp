@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  decoder-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run host tests
+        run: |
+          cmake -S components/proflame2/test -B build
+          cmake --build build
+          ctest --test-dir build --output-on-failure
+
+  # The web-flash YAMLs build the component from the checkout, so they are what
+  # catches an ESPHome release that breaks us. They also cover both boards.
+  # main is already compiled by webflash.yml.
+  compile:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [proflame2_tembed_webflash, proflame2_fireplace_webflash]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ESPHome
+        run: pip install --upgrade esphome
+      - name: Generate throwaway secrets
+        run: |
+          {
+            echo "webflash_api_key: \"$(openssl rand -base64 32)\""
+            echo "webflash_ota_password: \"$(openssl rand -hex 16)\""
+          } > secrets.yaml
+      - name: Compile
+        run: esphome compile ${{ matrix.config }}.yaml
