@@ -668,6 +668,9 @@ void ProFlame2Component::queue_send() { this->send_pending_ = true; }
 
 // Control methods
 void ProFlame2Component::set_power(bool state) {
+  if (!state && this->on_power_off_) {
+    this->on_power_off_();
+  }
   if (!state && this->rx_active_) {
     ESP_LOGW(TAG, "Power OFF requested during pairing; cancelling pairing");
     this->learn_cancel();

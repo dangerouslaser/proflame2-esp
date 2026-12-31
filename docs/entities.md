@@ -9,7 +9,7 @@ exposed):
 
 | Entity | Type | Notes |
 |---|---|---|
-| `switch.fireplace_power` | switch | manual on/off |
+| `switch.fireplace_power` | switch | manual on/off; turning it off also stops the climate |
 | `number.fireplace_flame_height` | number | 0–6 |
 | `number.fireplace_fan_speed` | number | 0–6 |
 | `light.fireplace_light` | light | brightness 1–100 % → level 1–6, gated on power |

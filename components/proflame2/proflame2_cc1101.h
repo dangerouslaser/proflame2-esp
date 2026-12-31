@@ -17,6 +17,7 @@
 #include "proflame2_decode.h"
 #include <atomic>
 #include <cstdint>
+#include <functional>
 
 namespace esphome {
 namespace proflame2 {
@@ -136,6 +137,8 @@ class ProFlame2Component : public Component,
   // explicit OFF must never be swallowed. OFF also aborts an active learn
   // flow, which would otherwise hold TX.
   void set_power(bool state);
+  // Called at the start of every set_power(false), whoever asked for it.
+  void set_on_power_off(std::function<void()> f) { this->on_power_off_ = std::move(f); }
   void set_pilot_mode(bool cpi_mode);
   void set_flame_level(uint8_t level);
   void set_fan_level(uint8_t level);
@@ -480,6 +483,7 @@ class ProFlame2Component : public Component,
   enum TxState : uint8_t { TX_IDLE = 0, TX_RUNNING = 1, TX_ERROR = 2 };
   TxState tx_state_{TX_IDLE};
   ProFlame2Command tx_command_{};  // state encoded in the burst being sent
+  std::function<void()> on_power_off_;
   bool on_sent_since_boot_{false};  // the last completed burst said ON
   uint32_t resend_interval_ms_{0};
   static constexpr uint8_t TX_REPEAT_TARGET = 5;   // 5 repeats like the real remote

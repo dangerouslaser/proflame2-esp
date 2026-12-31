@@ -233,6 +233,50 @@ static void test_thermostat_cycle() {
   CHECK(sent().back().secondary());
 }
 
+static void test_power_off_stops_thermostat() {
+  constexpr uint32_t MINUTE = 60000;
+  // Burner lit by the thermostat, room still cold.
+  factory_reset();
+  {
+    Device d;
+    d.run(1000);
+    d.radio.set_light_level(5);
+    d.temperature.publish_state(18);
+    d.heat(21);
+    d.run(3000);
+    CHECK(sent().back().power());
+    const size_t n = sent_count();
+    d.power.write_state(false);
+    d.run(30 * MINUTE);
+    CHECK(sent_count() == n + 1 && !sent().back().power());
+    CHECK(sent().back().fan() == 0);
+    CHECK(d.climate.mode == climate::CLIMATE_MODE_OFF);
+    CHECK(d.climate.action == climate::CLIMATE_ACTION_OFF);
+    // Turning power on by hand doesn't bring the thermostat back.
+    d.power.write_state(true);
+    d.temperature.publish_state(25);
+    d.run(MINUTE);
+    CHECK(sent().back().power() && sent().back().light() == 5);
+    CHECK(d.climate.mode == climate::CLIMATE_MODE_OFF);
+  }
+  // Pressed between cycles, with the burner already off.
+  factory_reset();
+  Device d;
+  d.run(1000);
+  d.temperature.publish_state(18);
+  d.heat(21);
+  d.run(3000);
+  d.temperature.publish_state(22);
+  d.run(8000);
+  CHECK(!sent().back().power());
+  CHECK(d.climate.mode == climate::CLIMATE_MODE_HEAT);  // its own off doesn't count
+  d.power.write_state(false);
+  d.temperature.publish_state(15);
+  d.run(30 * MINUTE);
+  CHECK(!sent().back().power());
+  CHECK(d.climate.mode == climate::CLIMATE_MODE_OFF);
+}
+
 static void test_unavailable_sensor_shuts_down() {
   factory_reset();
   Device d;
@@ -476,6 +520,7 @@ int main() {
       {"stuck radio is reset and OFF resent", test_stuck_radio_recovers},
       {"FIFO underflow is flushed and OFF resent", test_underflow_is_flushed},
       {"thermostat cycle keeps user settings", test_thermostat_cycle},
+      {"power OFF also stops the thermostat", test_power_off_stops_thermostat},
       {"unavailable sensor shuts down", test_unavailable_sensor_shuts_down},
       {"HA outage shuts down", test_ha_outage_shuts_down},
       {"ha_timeout 0 disables the check", test_ha_timeout_can_be_disabled},

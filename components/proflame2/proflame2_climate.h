@@ -48,6 +48,8 @@ class ProFlame2Climate : public climate::Climate, public Component {
   // Power, light, secondary and fan off, without letting the heat-mode values
   // replace the user's own light / secondary preferences.
   void shut_down_();
+  // Someone else turned the power off: leave HEAT, or it would relight.
+  void on_power_off_();
   void apply_fan_level_(uint8_t level);
   climate::ClimateFanMode level_to_fan_mode_(uint8_t level);
 
@@ -75,6 +77,8 @@ class ProFlame2Climate : public climate::Climate, public Component {
   uint32_t ha_last_seen_ms_{0};
   bool ha_lost_{false};
   bool feed_reported_{false};  // any value (NaN included) since boot
+
+  bool shutting_down_{false};  // inside shut_down_()
 
   // Set while the burner is running because we lit it.
   bool heat_started_{false};
