@@ -64,7 +64,7 @@ YAML's top-level `esphome:` block.
 
 ## Boot defaults
 
-A fresh boot (or one that hasn't seen any user input yet) starts with:
+A device that has never sent a command starts with:
 
 | Field | Default | Why |
 |---|---|---|
@@ -76,8 +76,14 @@ A fresh boot (or one that hasn't seen any user input yet) starts with:
 | Pilot Mode | IPI | Standard for most installations. |
 | Aux Power | OFF | |
 
-Once you change any of these, the latest value is what gets restored on the
-next power-on (per-field — see "State restoration" below).
+After that, a reboot restores the last state the device **sent**, including
+whether the burner is on. Rebooting doesn't affect the fireplace, so forgetting
+that it was lit would leave nothing in charge of turning it off. Restoring never
+transmits anything by itself.
+
+The fireplace never reports back, so this is still only what we last told it. If
+someone used the OEM remote or the wall switch meanwhile, press Power: ON and OFF
+are always transmitted, even when HA already shows that state.
 
 ## State restoration
 

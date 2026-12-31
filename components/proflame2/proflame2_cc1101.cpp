@@ -3,6 +3,9 @@
 #include "esphome/core/log.h"
 #include "esphome/core/helpers.h"
 
+#include <cmath>
+#include <cstring>
+
 #ifdef USE_ESP_IDF
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -145,11 +148,19 @@ void ProFlame2Component::setup() {
       .fan_level = 6,
       .aux_power = false,
       .flame_level = 6};
+  // A reboot (OTA, crash, power blip) doesn't touch the fireplace, so carry on
+  // from the last command it was sent. Nothing is transmitted here.
+  this->restore_state_();
 
   ESP_LOGCONFIG(TAG, "ProFlame 2 setup complete");
 }
 
 void ProFlame2Component::loop() {
+  if (!this->entities_synced_) {
+    this->entities_synced_ = true;
+    this->publish_entities_();
+  }
+
   if (this->send_pending_) {
     const uint32_t now = millis();
 
@@ -158,11 +169,13 @@ void ProFlame2Component::loop() {
     // service) starves the FIFO mid-transmission. service_tx_() has
     // already strobed SIDLE+SFTX, zeroed tx_repeat_left_, and set
     // send_pending_=true so the failed packet's intent is preserved.
-    // We just clear the error state and let the existing path below
-    // re-send current_state_ — the original user input isn't lost.
+    // Reset and reconfigure the chip before retrying: a timeout usually means
+    // its registers are wrong, and then no retry can succeed without it. The
+    // existing path below re-sends current_state_, so user input isn't lost.
     if (this->tx_state_ == TX_ERROR &&
         (now - this->last_transmission_ >= MIN_TRANSMISSION_INTERVAL)) {
-      ESP_LOGW(TAG, "Recovering from TX_ERROR — re-queuing dropped packet");
+      ESP_LOGW(TAG, "Recovering from TX_ERROR — resetting radio and resending");
+      this->reinit_radio_();
       this->tx_state_ = TX_IDLE;
       this->tx_repeat_left_ = 0;
     }
@@ -411,6 +424,16 @@ uint8_t ProFlame2Component::calculate_checksum(uint8_t cmd_byte, uint8_t c_const
   return (x << 4) | y;
 }
 
+uint8_t ProFlame2Component::encode_cmd1_(const ProFlame2Command &s) {
+  return (s.pilot_cpi ? 0x80 : 0x00) | ((s.light_level & 0x07) << 4) |
+         (s.thermostat ? 0x02 : 0x00) | (s.power ? 0x01 : 0x00);
+}
+
+uint8_t ProFlame2Component::encode_cmd2_(const ProFlame2Command &s) {
+  return (s.secondary_flame ? 0x80 : 0x00) | ((s.fan_level & 0x07) << 4) |
+         (s.aux_power ? 0x08 : 0x00) | (s.flame_level & 0x07);
+}
+
 void ProFlame2Component::build_packet(uint8_t *packet) {
   memset(packet, 0, 12);
 
@@ -418,15 +441,8 @@ void ProFlame2Component::build_packet(uint8_t *packet) {
   uint8_t serial2 = (this->serial_number_ >> 8) & 0xFF;
   uint8_t serial3 = this->serial_number_ & 0xFF;
 
-  uint8_t cmd1 = (this->current_state_.pilot_cpi ? 0x80 : 0x00) |
-                 ((this->current_state_.light_level & 0x07) << 4) |
-                 (this->current_state_.thermostat ? 0x02 : 0x00) |
-                 (this->current_state_.power ? 0x01 : 0x00);
-
-  uint8_t cmd2 = (this->current_state_.secondary_flame ? 0x80 : 0x00) |
-                 ((this->current_state_.fan_level & 0x07) << 4) |
-                 (this->current_state_.aux_power ? 0x08 : 0x00) |
-                 (this->current_state_.flame_level & 0x07);
+  uint8_t cmd1 = encode_cmd1_(this->current_state_);
+  uint8_t cmd2 = encode_cmd2_(this->current_state_);
 
   // ECC algorithm:  X = (c ^ (hi<<1) ^ hi ^ (lo<<1)) & 0xF
   //                 Y = (d ^ hi ^ lo) & 0xF
@@ -587,6 +603,14 @@ void ProFlame2Component::transmit_command() {
 
   ESP_LOGD(TAG, "Sending single burst of %u bytes (%u repeats)", static_cast<unsigned>(this->tx_len_), static_cast<unsigned>(repeats));
 
+  // Record ON before sending and OFF only once it has gone out (service_tx_),
+  // so a crash in between can leave us wrongly believing the burner is on, but
+  // never wrongly believing it is off.
+  this->tx_command_ = this->current_state_;
+  if (this->tx_command_.power) {
+    this->persist_state_(this->tx_command_);
+  }
+
   this->start_tx_(this->tx_buf_, this->tx_len_);
   this->last_transmission_ = now;
 }
@@ -666,6 +690,7 @@ void ProFlame2Component::service_tx_() {
   if (underflow || marc == 0x16) {
     ESP_LOGE(TAG, "TX error: MARCSTATE=0x%02X TXBYTES=0x%02X (underflow=%d)",
              marc, txbytes_raw, underflow);
+    this->status_set_warning();
     this->send_strobe(CC1101_SIDLE);
     this->send_strobe(CC1101_SFTX);
     this->tx_state_ = TX_ERROR;
@@ -681,6 +706,7 @@ void ProFlame2Component::service_tx_() {
     ESP_LOGE(TAG, "TX timeout: MARCSTATE=0x%02X TXBYTES=%u pos=%u/%u", marc,
              txbytes, static_cast<unsigned>(this->tx_pos_),
              static_cast<unsigned>(this->tx_len_));
+    this->status_set_warning();
     this->send_strobe(CC1101_SIDLE);
     this->send_strobe(CC1101_SFTX);
     this->tx_state_ = TX_ERROR;
@@ -738,6 +764,8 @@ void ProFlame2Component::service_tx_() {
     }
 
     ESP_LOGD(TAG, "TX complete (all repeats done)");
+    this->persist_state_(this->tx_command_);
+    this->status_clear_warning();
 
     // If something changed while we were blasting repeats, send latest state
     // now
@@ -752,7 +780,17 @@ void ProFlame2Component::queue_send() { this->send_pending_ = true; }
 
 // Control methods
 void ProFlame2Component::set_power(bool state) {
-  if (this->current_state_.power != state) {
+  if (!state && this->rx_active_) {
+    ESP_LOGW(TAG, "Power OFF requested during pairing; cancelling pairing");
+    this->learn_cancel();
+  }
+  if (this->current_state_.power == state) {
+    ESP_LOGI(TAG, "Power already %s; sending again", state ? "ON" : "OFF");
+    if (this->power_switch_) {
+      this->power_switch_->publish_state(state);
+    }
+    this->queue_send();
+  } else {
     this->current_state_.power = state;
     this->buffer_dirty_ = true;
     if (this->power_switch_) {
@@ -910,7 +948,9 @@ void ProFlame2Light::write_state(light::LightState *state) {
   const bool is_on = state->remote_values.is_on();
   const float bright = state->remote_values.get_brightness();
 
-  if (this->parent_ == nullptr) {
+  // LightState writes its own boot state before the parent has pushed the
+  // restored level; acting on that would transmit at boot.
+  if (this->parent_ == nullptr || !this->parent_->entities_synced()) {
     return;
   }
 
@@ -1067,6 +1107,87 @@ bool ProFlame2Component::load_learned_state_() {
   return true;
 }
 
+bool ProFlame2Component::restore_state_() {
+  this->pref_state_ = global_preferences->make_preference<ProFlame2SavedState>(
+      fnv1_hash("proflame2_state_v1"));
+
+  ProFlame2SavedState blob{};
+  if (!this->pref_state_.load(&blob) ||
+      blob.version != ProFlame2SavedState::kCurrentVersion) {
+    return false;
+  }
+  const size_t crc_len = sizeof(ProFlame2SavedState) - sizeof(uint32_t);
+  if (crc32_iso_(reinterpret_cast<const uint8_t *>(&blob), crc_len) != blob.crc32) {
+    ESP_LOGW(TAG, "Saved fireplace state is corrupt; ignoring");
+    return false;
+  }
+
+  auto level = [](uint8_t v) -> uint8_t { return v > 6 ? 6 : v; };
+  this->current_state_ = ProFlame2Command{
+      .pilot_cpi = (blob.cmd1 & 0x80) != 0,
+      .light_level = level((blob.cmd1 >> 4) & 0x07),
+      .thermostat = false,
+      .power = (blob.cmd1 & 0x01) != 0,
+      .secondary_flame = (blob.cmd2 & 0x80) != 0,
+      .fan_level = level((blob.cmd2 >> 4) & 0x07),
+      .aux_power = (blob.cmd2 & 0x08) != 0,
+      .flame_level = level(blob.cmd2 & 0x07)};
+  this->remembered_light_level_ = level(blob.remembered_light);
+  this->remembered_secondary_flame_ = blob.remembered_secondary != 0;
+  this->saved_state_ = blob;
+  ESP_LOGI(TAG, "Restored last sent state: power=%s flame=%u fan=%u light=%u",
+           this->current_state_.power ? "ON" : "OFF",
+           this->current_state_.flame_level, this->current_state_.fan_level,
+           this->current_state_.light_level);
+  return true;
+}
+
+void ProFlame2Component::persist_state_(const ProFlame2Command &state) {
+  ProFlame2SavedState blob{};
+  blob.version = ProFlame2SavedState::kCurrentVersion;
+  blob.cmd1 = encode_cmd1_(state);
+  blob.cmd2 = encode_cmd2_(state);
+  blob.remembered_light = this->remembered_light_level_;
+  blob.remembered_secondary = this->remembered_secondary_flame_ ? 1 : 0;
+  blob.crc32 = crc32_iso_(reinterpret_cast<const uint8_t *>(&blob),
+                          sizeof(ProFlame2SavedState) - sizeof(uint32_t));
+  if (memcmp(&blob, &this->saved_state_, sizeof(blob)) == 0) {
+    return;
+  }
+  const bool power_changed = ((blob.cmd1 ^ this->saved_state_.cmd1) & 0x01) != 0;
+  if (!this->pref_state_.save(&blob)) {
+    ESP_LOGW(TAG, "Could not save fireplace state");
+    return;
+  }
+  this->saved_state_ = blob;
+  // Level tweaks can wait for ESPHome's periodic flush; the power bit can't.
+  if (power_changed) {
+    global_preferences->sync();
+  }
+}
+
+void ProFlame2Component::publish_entities_() {
+  const auto &s = this->current_state_;
+  if (this->power_switch_) this->power_switch_->publish_state(s.power);
+  if (this->pilot_switch_) this->pilot_switch_->publish_state(s.pilot_cpi);
+  if (this->aux_switch_) this->aux_switch_->publish_state(s.aux_power);
+  if (this->secondary_flame_switch_) {
+    // The burner isn't lit while power is off, whatever the next-on default is.
+    this->secondary_flame_switch_->publish_state(s.power && s.secondary_flame);
+  }
+  if (this->flame_number_) this->flame_number_->publish_state(s.flame_level);
+  if (this->fan_number_) this->fan_number_->publish_state(s.fan_level);
+  if (this->light_state_ != nullptr) {
+    auto call = this->light_state_->make_call();
+    call.set_state(s.light_level > 0);
+    if (s.light_level > 0) {
+      call.set_brightness(static_cast<float>(s.light_level) / 6.0f);
+    }
+    call.set_transition_length(0);
+    call.perform();
+  }
+}
+
 void ProFlame2Component::publish_diagnostic_sensors_() {
   if (this->serial_number_sensor_ != nullptr) {
     char buf[12];
@@ -1088,7 +1209,7 @@ void ProFlame2Component::publish_diagnostic_sensors_() {
 }
 
 void ProFlame2ConfigNumber::setup() {
-  this->pref_ = global_preferences->make_preference<float>(this->get_object_id_hash());
+  this->pref_ = this->make_entity_preference<float>();
   float v;
   if (!this->pref_.load(&v) || std::isnan(v)) {
     v = this->default_value_;

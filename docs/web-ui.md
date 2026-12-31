@@ -14,6 +14,10 @@ The example YAMLs ship with HTTP basic auth enabled — set the password via
 the `fireplace_remote_web_password` secret. Strip the `auth:` block if
 you'd rather not require credentials on a trusted LAN.
 
+The web-flash builds have no web password. Anyone on your network can use the
+page, including on the device's own password-protected setup hotspot, which
+appears when your Wi-Fi is down.
+
 ## When this is useful
 
 - HA add-on hosting your dashboard goes down — the device still works.

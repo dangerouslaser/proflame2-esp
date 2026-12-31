@@ -99,6 +99,10 @@ proflame2:
   climate:
     name: "Fireplace"
     sensor: room_temp
+    # HEAT shuts the burner down once HA has been unreachable this long, since
+    # the last temperature would otherwise be trusted forever. Set to 0s only
+    # if `sensor:` is wired to the ESP and doesn't come from Home Assistant.
+    ha_timeout: 5min
     visual:
       min_temperature: 60°F
       max_temperature: 85°F

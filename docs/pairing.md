@@ -98,6 +98,9 @@ before letting you commit:
 - A second `cmd_byte` that inverts to a *different* `(c, d)` aborts the
   capture with an `ECC formula mismatch` log line — the formula doesn't
   fit a non-standard ProFlame variant.
+- An unconfirmed pairing is discarded after 60 s. Other commands wait while
+  pairing is active, but turning the power **off** cancels pairing and goes out
+  straight away.
 - Confirmation is a hold (T-Embed) or an explicit HA button click (plain
   ESP32) — no auto-commit on first capture.
 

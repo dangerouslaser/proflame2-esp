@@ -35,6 +35,9 @@ esp32:
 logger:
 
 api:
+  # The default reboots the device after 15 min without Home Assistant. That
+  # helps nothing here, and the thermostat handles the outage itself.
+  reboot_timeout: 0s
   encryption:
     key: !secret fireplace_remote_api_key
 

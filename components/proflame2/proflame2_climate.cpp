@@ -1,5 +1,9 @@
 #include "proflame2_climate.h"
+#include "esphome/core/defines.h"
 #include "esphome/core/log.h"
+#ifdef USE_API
+#include "esphome/components/api/api_server.h"
+#endif
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -13,11 +17,13 @@ void ProFlame2Climate::set_sensor(sensor::Sensor *s) {
   this->sensor_ = s;
   if (s != nullptr) {
     // Propagate NaN intentionally — when HA marks the upstream sensor as
-    // unavailable/unknown (HA reboot, source-entity error, etc.) the
-    // homeassistant platform publishes NaN. Letting it through keeps HA's
-    // climate card honest and lets run_hysteresis_() take its NaN-safety
-    // branch (which drops the burner) on the next tick.
+    // unavailable/unknown (source-entity error, etc.) the homeassistant
+    // platform publishes NaN. Letting it through keeps HA's climate card
+    // honest and lets run_hysteresis_() take its NaN-safety branch (which
+    // drops the burner) on the next tick. Losing HA itself publishes nothing;
+    // check_ha_link_() covers that.
     s->add_on_state_callback([this](float v) {
+      this->feed_reported_ = true;
       this->current_temperature = v;
       this->publish_state();
     });
@@ -32,10 +38,12 @@ void ProFlame2Climate::setup() {
   // users wanting fine control can still drive the existing `fan` number entity.
   // Mapping (also enforced in apply_fan_level_): OFF→0, LOW→2, MEDIUM→4, HIGH→6.
 
-  // Restore mode + target_temperature from RTC if a previous boot had them set.
+  // Restore mode + target_temperature if a previous boot had them set. apply()
+  // rather than to_call().perform(): the latter goes through control(), which
+  // would transmit at boot.
   auto restore = this->restore_state_();
   if (restore.has_value()) {
-    restore->to_call(this).perform();
+    restore->apply(this);
   } else {
     this->mode = climate::CLIMATE_MODE_OFF;
     this->target_temperature = 21.0f;  // ~70°F sensible default
@@ -77,12 +85,9 @@ void ProFlame2Climate::control(const climate::ClimateCall &call) {
     if (new_mode != this->mode) {
       this->mode = new_mode;
       if (new_mode == climate::CLIMATE_MODE_OFF) {
-        // Clean stop: drop secondary flame + fan and force power off.
-        if (this->parent_ != nullptr && this->parent_->current_state_.power) {
-          this->parent_->set_secondary_flame(false);
-          this->parent_->set_fan_level(0);
-          this->parent_->set_power(false);
-          this->parent_->queue_send();
+        // Sent even if we think the burner is already off — see set_power().
+        if (this->parent_ != nullptr) {
+          this->shut_down_();
         }
         this->action = climate::CLIMATE_ACTION_OFF;
       } else if (new_mode == climate::CLIMATE_MODE_HEAT) {
@@ -147,7 +152,52 @@ void ProFlame2Climate::loop() {
   }
   this->last_eval_ms_ = now;
   this->first_eval_ = false;
+  this->check_ha_link_();
   this->run_hysteresis_();
+}
+
+void ProFlame2Climate::check_ha_link_() {
+#ifdef USE_API
+  if (this->ha_timeout_ms_ == 0) {
+    return;
+  }
+  const uint32_t now = millis();
+  if (api::global_api_server != nullptr &&
+      api::global_api_server->is_connected_with_state_subscription()) {
+    this->ha_last_seen_ms_ = now;
+    this->ha_lost_ = false;
+    return;
+  }
+  if (!this->ha_lost_ && now - this->ha_last_seen_ms_ > this->ha_timeout_ms_) {
+    ESP_LOGW(TAG, "Home Assistant unreachable for %u s; temperature is stale",
+             static_cast<unsigned>(this->ha_timeout_ms_ / 1000));
+    this->ha_lost_ = true;
+    // Forget the old reading so it can't relight the burner between HA
+    // reconnecting and the first fresh value.
+    this->current_temperature = NAN;
+    this->publish_state();
+  }
+#endif
+}
+
+void ProFlame2Climate::shut_down_() {
+  const auto &state = this->parent_->current_state_;
+  // Only put the user's values back if nobody changed ours mid-cycle.
+  const bool restore_light =
+      this->heat_started_ && state.light_level == this->heat_light_applied_;
+  const bool restore_secondary =
+      this->heat_started_ && state.secondary_flame == this->heat_secondary_applied_;
+  this->heat_started_ = false;
+
+  this->parent_->set_fan_level(0);
+  this->parent_->set_power(false);  // also clears light + secondary
+  // With power off these two only set the next-power-on preference.
+  if (restore_light) {
+    this->parent_->set_light_level(this->user_light_);
+  }
+  if (restore_secondary) {
+    this->parent_->set_secondary_flame(this->user_secondary_);
+  }
 }
 
 void ProFlame2Climate::run_hysteresis_() {
@@ -166,16 +216,25 @@ void ProFlame2Climate::run_hysteresis_() {
   // HEAT mode below.
   const float current = this->current_temperature;
   const float target = this->target_temperature;
-  if (std::isnan(current) || std::isnan(target)) {
+  const bool power_on = this->parent_->current_state_.power;
+  if (!power_on) {
+    this->heat_started_ = false;
+  }
+
+  if (this->ha_lost_ || std::isnan(current) || std::isnan(target)) {
+    // Just booted with the burner on: give HA a chance to deliver the first
+    // reading instead of cycling the burner on every reboot.
+    const uint32_t grace =
+        this->ha_timeout_ms_ != 0 ? this->ha_timeout_ms_ : BOOT_GRACE_MS;
+    if (power_on && !this->feed_reported_ && !this->ha_lost_ && millis() < grace) {
+      return;
+    }
     // Lost the temperature feed (HA unavailable, helper error, etc.). This is
     // a gas appliance — fail safe by dropping the burner if it's currently on.
     bool republish = false;
-    if (this->parent_ != nullptr && this->parent_->current_state_.power) {
+    if (power_on) {
       ESP_LOGW(TAG, "Temperature unavailable; shutting fireplace down");
-      this->parent_->set_secondary_flame(false);
-      this->parent_->set_fan_level(0);
-      this->parent_->set_power(false);
-      this->parent_->queue_send();
+      this->shut_down_();
       republish = true;
     }
     if (this->action != climate::CLIMATE_ACTION_IDLE) {
@@ -188,7 +247,6 @@ void ProFlame2Climate::run_hysteresis_() {
     return;
   }
 
-  const bool power_on = this->parent_->current_state_.power;
   bool changed = false;
 
   if (!power_on && current < (target - this->hysteresis_)) {
@@ -196,11 +254,16 @@ void ProFlame2Climate::run_hysteresis_() {
     // Order matters: set_power(true) auto-defaults secondary flame to ON, so
     // call it BEFORE set_secondary_flame() with the user's heat-config value
     // so the user's choice (which may be OFF) wins over the auto-default.
+    this->user_light_ = this->parent_->get_remembered_light_level();
+    this->user_secondary_ = this->parent_->get_remembered_secondary_flame();
+    this->heat_light_applied_ = this->get_heat_light_level_();
+    this->heat_secondary_applied_ = this->get_heat_secondary_flame_();
+    this->heat_started_ = true;
     this->parent_->set_flame_level(this->get_heat_flame_level_());
     this->parent_->set_fan_level(this->get_heat_fan_level_());
-    this->parent_->set_light_level(this->get_heat_light_level_());
+    this->parent_->set_light_level(this->heat_light_applied_);
     this->parent_->set_power(true);
-    this->parent_->set_secondary_flame(this->get_heat_secondary_flame_());
+    this->parent_->set_secondary_flame(this->heat_secondary_applied_);
     this->parent_->queue_send();
     if (this->action != climate::CLIMATE_ACTION_HEATING) {
       this->action = climate::CLIMATE_ACTION_HEATING;
@@ -209,10 +272,7 @@ void ProFlame2Climate::run_hysteresis_() {
   } else if (power_on && current >= (target + this->hysteresis_)) {
     // Cycle off: drop fan + secondary along with power so the fireplace doesn't
     // sit blowing room-temp air after the burner shuts down.
-    this->parent_->set_secondary_flame(false);
-    this->parent_->set_fan_level(0);
-    this->parent_->set_power(false);
-    this->parent_->queue_send();
+    this->shut_down_();
     if (this->action != climate::CLIMATE_ACTION_IDLE) {
       this->action = climate::CLIMATE_ACTION_IDLE;
       changed = true;

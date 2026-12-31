@@ -41,6 +41,7 @@ jobs:
           {
             echo "webflash_api_key: \"$(openssl rand -base64 32)\""
             echo "webflash_ota_password: \"$(openssl rand -hex 16)\""
+            echo "webflash_ap_password: \"$(openssl rand -hex 8)\""
           } > secrets.yaml
       - name: Compile
         run: esphome compile ${{ matrix.config }}.yaml

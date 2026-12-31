@@ -26,7 +26,7 @@ void ProFlame2Component::learn_start() {
   if (!this->rx_active_) {
     // start_rx_capture refused (TX in flight, etc.). Bounce back to kIdle.
     ESP_LOGW(TAG_LEARN, "RX could not start; aborting learn");
-    this->learn_state_ = LearnState::kFailed;
+    this->learn_state_ = LearnState::kFailed;  // radio untouched, no reinit
     return;
   }
   ESP_LOGI(TAG_LEARN, "Learn-mode armed — press any button on the OEM remote");
@@ -49,6 +49,12 @@ void ProFlame2Component::learn_cancel() {
   ESP_LOGI(TAG_LEARN, "Learn-mode cancelled");
 }
 
+void ProFlame2Component::learn_fail_() {
+  this->stop_rx_capture();
+  this->reinit_radio_();  // see learn_cancel()
+  this->learn_state_ = LearnState::kFailed;
+}
+
 bool ProFlame2Component::learn_confirm() {
   if (this->learn_state_ != LearnState::kConverged) {
     ESP_LOGW(TAG_LEARN, "learn_confirm called outside kConverged (state=%u)",
@@ -59,6 +65,14 @@ bool ProFlame2Component::learn_confirm() {
   const auto &c = this->learn_candidate_;
   const bool ok = this->save_learned_state_(c.serial, c.c1, c.d1, c.c2, c.d2);
   this->stop_rx_capture();
+
+  // Bring the CC1101 back to the same clean register set setup() leaves it
+  // in. Without this, the next TX inherits the RX-mode FOCCFG / AGCCTRL2/1/0
+  // values from learn-mode (the TX table doesn't write those four regs), and
+  // even though MARCSTATE looks correct the chip transmits modulation the
+  // fireplace can't decode — the symptom that previously required a reboot
+  // to clear.
+  this->reinit_radio_();
 
   if (!ok) {
     ESP_LOGE(TAG_LEARN, "NVS save failed; staying converged for retry");
@@ -73,14 +87,6 @@ bool ProFlame2Component::learn_confirm() {
   this->ecc_c2_ = c.c2 & 0x0F;
   this->ecc_d2_ = c.d2 & 0x0F;
   this->config_source_ = ConfigSource::kNvsLearned;
-
-  // Bring the CC1101 back to the same clean register set setup() leaves it
-  // in. Without this, the next TX inherits the RX-mode FOCCFG / AGCCTRL2/1/0
-  // values from learn-mode (the TX table doesn't write those four regs), and
-  // even though MARCSTATE looks correct the chip transmits modulation the
-  // fireplace can't decode — the symptom that previously required a reboot
-  // to clear.
-  this->reinit_radio_();
 
   this->learn_state_ = LearnState::kPersisted;
   this->learn_persisted_ms_ = millis();
@@ -164,8 +170,7 @@ void ProFlame2Component::on_packet_decoded_(const DecodedPacket &p) {
              "See docs/troubleshooting.md.",
              c.cmd1.seen[0], c.cmd2.seen[0], c.c1, c.d1, c.c2, c.d2,
              p.cmd1, p.cmd2, p.c1, p.d1, p.c2, p.d2);
-    this->stop_rx_capture();
-    this->learn_state_ = LearnState::kFailed;
+    this->learn_fail_();
     return;
   }
 
@@ -182,6 +187,7 @@ void ProFlame2Component::on_packet_decoded_(const DecodedPacket &p) {
       c.cmd1.distinct >= kLearnMinDistinctCmds &&
       c.cmd2.distinct >= kLearnMinDistinctCmds) {
     this->learn_state_ = LearnState::kConverged;
+    this->learn_converged_ms_ = millis();
     ESP_LOGI(TAG_LEARN,
              "CONVERGED — awaiting user confirm: serial=0x%06X c1=0x%X "
              "d1=0x%X c2=0x%X d2=0x%X (validated across %u distinct cmd1, "
@@ -208,8 +214,7 @@ void ProFlame2Component::service_learn_() {
                this->learn_candidate_.valid_packet_count,
                this->learn_candidate_.cmd1.distinct,
                this->learn_candidate_.cmd2.distinct, kLearnMinDistinctCmds);
-      this->stop_rx_capture();
-      this->learn_state_ = LearnState::kFailed;
+      this->learn_fail_();
     }
     return;
   }
@@ -221,7 +226,16 @@ void ProFlame2Component::service_learn_() {
     return;
   }
 
-  // kConverged or kFailed: wait for user input (confirm/cancel via UI).
+  if (this->learn_state_ == LearnState::kConverged) {
+    if (now - this->learn_converged_ms_ > kLearnConfirmTimeoutMs) {
+      ESP_LOGW(TAG_LEARN, "Pairing not confirmed within %u s; discarding it",
+               static_cast<unsigned>(kLearnConfirmTimeoutMs / 1000));
+      this->learn_fail_();
+    }
+    return;
+  }
+
+  // kFailed: wait for user input. RX is off, so commands still go out.
 }
 
 bool ProFlame2Component::save_learned_state_(uint32_t serial, uint8_t c1,
