@@ -43,7 +43,9 @@ api:
 
 ota:
   - platform: esphome
-    password: !secret fireplace_remote_ota_password
+    # Uses the api key above. If the device still runs firmware built before
+    # ESPHome 2026.9, see docs/installation.md#updating-an-older-device first.
+    encryption:
 
 wifi:
   ssid: !secret wifi_ssid
@@ -145,6 +147,8 @@ text_sensor:
 web_server:
   port: 80
   auth:
+    # Browsers never send the password itself over the network.
+    type: digest
     username: admin
     password: !secret fireplace_remote_web_password
 

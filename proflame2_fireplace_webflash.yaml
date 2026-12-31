@@ -7,7 +7,7 @@
 #
 #   - WiFi creds       → Improv-WiFi over USB serial.
 #   - API encryption   → unique per-build key, surfaced on the Pages flasher.
-#   - OTA password     → unique per-build, same flow.
+#   - OTA updates      → encrypted with the same key.
 #   - Pairing identity → no serial/ECC; user pairs from HA after first boot
 #                        via the Pair Remote / Confirm Pairing buttons.
 #
@@ -53,7 +53,7 @@ api:
 
 ota:
   - platform: esphome
-    password: !secret webflash_ota_password
+    encryption:  # uses the api key above
 
 wifi:
   ap:

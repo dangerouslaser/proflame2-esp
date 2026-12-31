@@ -38,8 +38,7 @@ void ProFlame2Component::start_rx_capture() {
   if (this->rx_active_) {
     return;  // idempotent
   }
-  if (this->tx_state_ != TX_IDLE || this->send_pending_ ||
-      this->tx_repeat_left_ != 0) {
+  if (this->tx_state_ != TX_IDLE || this->send_pending_) {
     ESP_LOGW(TAG_RX, "Refusing RX start — TX in flight");
     return;
   }
@@ -74,11 +73,7 @@ void ProFlame2Component::start_rx_capture() {
   // Give the chip a beat to enter RX, then dump key registers + RSSI so we
   // can confirm what's actually loaded vs what we wrote, and whether it's
   // hearing anything on the antenna.
-#ifdef USE_ESP_IDF
-  vTaskDelay(pdMS_TO_TICKS(2));
-#else
   delay(2);
-#endif
   const uint8_t marcstate = this->read_status_register(0x35) & 0x1F;
   const uint8_t rssi_raw = this->read_status_register(0x34);
   const int rssi_dbm = (rssi_raw >= 128 ? (rssi_raw - 256) : rssi_raw) / 2 - 74;

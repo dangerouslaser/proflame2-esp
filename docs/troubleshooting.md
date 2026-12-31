@@ -51,8 +51,8 @@
 - **TX stalls / fireplace stops responding to commands after a while** →
   a long loop iteration (display redraw, WiFi housekeeping, learn-mode
   service) can underflow the CC1101's TX FIFO. The component
-  resets the radio and re-sends the dropped packet. Repeated `TX timeout`
-  lines mean the radio itself isn't responding: check wiring and power.
+  resets the radio and re-sends the dropped packet. If it keeps failing, see
+  [Radio Problem](#radio-problem).
 - **Compile fails** → ESPHome ≥ 2026.9 needed (climate feature flags, the
   `mipi_spi` display and `channel_colors`). The climate entity also requires the ESP-IDF framework (Arduino is
   untested here).
@@ -80,3 +80,18 @@
   sockets on each handshake retry and eventually exhaust the device's
   `max_connections` cap. Stop the dashboard container when not actively
   flashing/editing — the HA integration doesn't need it.
+
+## Radio Problem
+
+The *Radio Problem* sensor turns on (and the T-Embed shows `RADIO FAULT`) when
+the CC1101 doesn't answer, or when sending fails three times in a row. Check its
+wiring and 3.3 V supply. **The fireplace keeps doing whatever it was last told**,
+so if you need it off, use the OEM remote or the wall switch.
+
+- The radio is checked at startup, before and after every command, and once a
+  minute while idle. If a power dip made it forget its settings, they are
+  restored automatically and you'll only see a line in the log.
+- **OFF** is retried every 5 s for as long as it takes.
+- **ON** is given up after a minute, so the burner can't light by itself hours
+  later when a loose wire makes contact. Power and the thermostat then switch to
+  OFF. This doesn't apply if the burner was already on.

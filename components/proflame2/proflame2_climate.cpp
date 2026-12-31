@@ -137,7 +137,6 @@ void ProFlame2Climate::apply_fan_level_(uint8_t level) {
   this->set_fan_mode_(this->level_to_fan_mode_(level));
   if (this->parent_->current_state_.fan_level != level) {
     this->parent_->set_fan_level(level);
-    this->parent_->queue_send();
   }
 }
 
@@ -285,7 +284,6 @@ void ProFlame2Climate::run_hysteresis_() {
     this->parent_->set_light_level(this->heat_light_applied_);
     this->parent_->set_power(true);
     this->parent_->set_secondary_flame(this->heat_secondary_applied_);
-    this->parent_->queue_send();
     if (this->action != climate::CLIMATE_ACTION_HEATING) {
       this->action = climate::CLIMATE_ACTION_HEATING;
       changed = true;

@@ -12,12 +12,12 @@
 #                        the GitHub Pages flasher next to the Install button
 #                        (Copy → paste into HA on adoption). HA's current
 #                        "Add device" flow effectively requires a key.
-#   - OTA password     → unique per-build, same flow. Without one, anyone
-#                        on the LAN could push arbitrary firmware to the
-#                        device — modest but non-zero protection.
+#   - OTA updates      → encrypted with the same key. Without it, anyone on
+#                        the LAN could push arbitrary firmware to the device —
+#                        modest but non-zero protection.
 #
-# Both creds are extractable from the public firmware bin, so they're more
-# UX bridges than real secrets. Users wanting permanent private credentials
+# The key is extractable from the public firmware bin, so it's more of a UX
+# bridge than a real secret. Users wanting permanent private credentials
 # OTA-reflash with their own YAML + secrets.yaml — see docs/installation.md.
 #   - Pairing identity → no serial_number / ecc_constants block. The CC1101
 #                        boots with the schema-default placeholder serial and
@@ -71,11 +71,11 @@ api:
   encryption:
     key: !secret webflash_api_key
 
-# Per-build OTA password — same pattern. Stops casual LAN attackers from
-# reflashing arbitrary firmware to the device.
+# Updates need the same key, which stops casual LAN attackers from reflashing
+# arbitrary firmware to the device.
 ota:
   - platform: esphome
-    password: !secret webflash_ota_password
+    encryption:
 
 # WiFi credentials are pushed by the browser via Improv-WiFi over USB serial
 # right after the install completes. The fallback AP comes up whenever Wi-Fi

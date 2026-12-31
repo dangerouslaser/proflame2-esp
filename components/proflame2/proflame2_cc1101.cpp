@@ -6,14 +6,6 @@
 #include <cmath>
 #include <cstring>
 
-#ifdef USE_ESP_IDF
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#define YIELD() taskYIELD()
-#else
-#define YIELD() yield()
-#endif
-
 namespace esphome {
 namespace proflame2 {
 
@@ -112,11 +104,7 @@ void ProFlame2Component::setup() {
   if (this->pwr_en_pin_ != nullptr || this->ant_sw0_pin_ != nullptr ||
       this->ant_sw1_pin_ != nullptr) {
     // Let the rail and the RF switch settle before SPI starts pinging the chip.
-#ifdef USE_ESP_IDF
-    vTaskDelay(pdMS_TO_TICKS(10));
-#else
     delay(10);
-#endif
   }
 
   this->spi_setup();
@@ -128,6 +116,7 @@ void ProFlame2Component::setup() {
   }
 
   this->reinit_radio_();
+  this->set_radio_problem_(!this->radio_ok_());
 
   // NVS-backed learned state (serial + ECC) — overrides YAML when valid.
   this->load_learned_state_();
@@ -142,7 +131,6 @@ void ProFlame2Component::setup() {
   this->current_state_ = ProFlame2Command{
       .pilot_cpi = false,
       .light_level = 0,
-      .thermostat = false,
       .power = false,
       .secondary_flame = true,
       .fan_level = 6,
@@ -172,29 +160,26 @@ void ProFlame2Component::loop() {
   if (this->send_pending_) {
     const uint32_t now = millis();
 
-    // Auto-recover from a stuck TX_ERROR. Underflows happen when a long
-    // loop iteration (display redraw, WiFi housekeeping, learn-mode
-    // service) starves the FIFO mid-transmission. service_tx_() has
-    // already strobed SIDLE+SFTX, zeroed tx_repeat_left_, and set
-    // send_pending_=true so the failed packet's intent is preserved.
-    // Reset and reconfigure the chip before retrying: a timeout usually means
-    // its registers are wrong, and then no retry can succeed without it. The
-    // existing path below re-sends current_state_, so user input isn't lost.
-    if (this->tx_state_ == TX_ERROR &&
-        (now - this->last_transmission_ >= MIN_TRANSMISSION_INTERVAL)) {
-      ESP_LOGW(TAG, "Recovering from TX_ERROR — resetting radio and resending");
+    // A failed transmit leaves send_pending_ set, so the user's intent isn't
+    // lost. Reset and reconfigure the chip before retrying: its settings may
+    // be gone, and then no retry can succeed without it.
+    const uint32_t retry_after =
+        this->tx_failures_ < 3 ? MIN_TRANSMISSION_INTERVAL : FAILED_RETRY_INTERVAL;
+    if (this->tx_state_ == TX_ERROR && now - this->last_transmission_ >= retry_after) {
       this->reinit_radio_();
       this->tx_state_ = TX_IDLE;
-      this->tx_repeat_left_ = 0;
     }
 
     if (this->spi_ready_ && this->tx_state_ == TX_IDLE &&
-        this->tx_repeat_left_ == 0 && !this->rx_active_ &&
+        !this->rx_active_ &&
         (now - this->last_transmission_ >= MIN_TRANSMISSION_INTERVAL)) {
       this->send_pending_ = false;
-      this->buffer_dirty_ = false;
-      this->transmit_command();
+      this->transmit_command_();
     }
+  } else if (this->tx_state_ == TX_IDLE && this->radio_mode_ == RadioMode::kTx &&
+             millis() - this->last_radio_check_ms_ >= RADIO_CHECK_INTERVAL) {
+    // Find a fault before someone needs the radio.
+    this->check_idle_radio_();
   }
 
   if (this->rx_active_) {
@@ -204,44 +189,15 @@ void ProFlame2Component::loop() {
     this->service_learn_();
   }
 
-  // NOTE: tx_repeat_left_ is always 0 in normal operation — transmit_command()
-  // uses a single contiguous burst for all repeats. Block retained for potential
-  // future debug use.
-  // If we're in repeat-gap waiting window, fire next repeat when time arrives
-  if (this->tx_state_ == TX_IDLE && this->tx_repeat_left_ > 0) {
-    const uint32_t now = millis();
-    if (now >= this->tx_next_repeat_ms_) {
-      // next repeat of the SAME tx_buf_ (already loaded)
-      this->start_tx_(this->tx_buf_, this->tx_len_);
-      // start_tx_ sets TX_RUNNING; service_tx_ will decrement repeat count on
-      // completion
-    }
-  }
-
   if (this->tx_state_ == TX_RUNNING) {
     this->service_tx_();
-    YIELD();
-  } else if (this->tx_repeat_left_ > 0) {
-    // Keep the repeat gap short; avoid 10 ms idle delays while waiting
-#ifdef USE_ESP_IDF
-    vTaskDelay(pdMS_TO_TICKS(1));
-#else
-    delay(1);
-#endif
+    yield();
   } else if (this->rx_active_) {
     // Drain the RX ring frequently to avoid overflows during a packet burst
     // (~182 edges per 38 ms repetition).
-#ifdef USE_ESP_IDF
-    vTaskDelay(pdMS_TO_TICKS(1));
-#else
     delay(1);
-#endif
   } else {
-#ifdef USE_ESP_IDF
-    vTaskDelay(pdMS_TO_TICKS(10));
-#else
     delay(10);
-#endif
   }
 }
 
@@ -254,8 +210,8 @@ void ProFlame2Component::dump_config() {
   const char *source = (this->config_source_ == ConfigSource::kNvsLearned)
                            ? "NVS v1 (learned)"
                            : "YAML";
-  ESP_LOGCONFIG(TAG, "  Serial Number: 0x%08X (%s)", this->serial_number_,
-                source);
+  ESP_LOGCONFIG(TAG, "  Serial Number: 0x%08X (%s)",
+                static_cast<unsigned>(this->serial_number_), source);
   if (this->is_extended_format()) {
     ESP_LOGCONFIG(TAG, "  Packet Format: extended (%s)", source);
   } else {
@@ -329,11 +285,7 @@ void ProFlame2Component::reset_cc1101() {
   this->write_byte(CC1101_SRES);
   this->disable();
 
-#ifdef USE_ESP_IDF
-  vTaskDelay(pdMS_TO_TICKS(2));
-#else
   delay(2);
-#endif
 }
 
 void ProFlame2Component::configure_cc1101() {
@@ -355,11 +307,7 @@ void ProFlame2Component::configure_cc1101() {
 void ProFlame2Component::reinit_radio_() {
   this->reset_cc1101();
 
-#ifdef USE_ESP_IDF
-  vTaskDelay(pdMS_TO_TICKS(10));
-#else
   delay(10);
-#endif
 
   this->configure_cc1101();
 
@@ -374,6 +322,63 @@ void ProFlame2Component::reinit_radio_() {
     this->write_byte(pa_table[i]);
   }
   this->disable();
+}
+
+bool ProFlame2Component::radio_ok_() {
+  // With broken wiring or no power, every read is all zeros or all ones.
+  const uint8_t version = this->read_status_register(CC1101_VERSION);
+  if (version == 0x00 || version == 0xFF) {
+    return false;
+  }
+  // After a brief loss of power the chip answers but is back on its defaults.
+  // These registers all differ from their reset value.
+  for (const auto &entry : CC1101_CONFIG_TX) {
+    switch (entry[0]) {
+      case CC1101_FREQ2:
+      case CC1101_FREQ1:
+      case CC1101_FREQ0:
+      case CC1101_MDMCFG2:
+      case CC1101_FREND0:
+        if (this->read_register(entry[0]) != entry[1]) {
+          return false;
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return true;
+}
+
+void ProFlame2Component::check_idle_radio_() {
+  this->last_radio_check_ms_ = millis();
+  bool ok = this->radio_ok_();
+  if (!ok) {
+    this->reinit_radio_();
+    ok = this->radio_ok_();
+    if (ok) {
+      ESP_LOGW(TAG, "Radio had lost its settings (power dip?); restored");
+    }
+  }
+  this->set_radio_problem_(!ok);
+}
+
+void ProFlame2Component::set_radio_problem_(bool problem) {
+  if (problem == this->radio_problem_) {
+    return;
+  }
+  this->radio_problem_ = problem;
+  if (problem) {
+    ESP_LOGE(TAG, "Radio fault: commands aren't reaching the fireplace. Check "
+                  "the CC1101's wiring and power");
+    this->status_set_warning();
+  } else {
+    ESP_LOGI(TAG, "Radio is working again");
+    this->status_clear_warning();
+  }
+  if (this->radio_problem_sensor_ != nullptr) {
+    this->radio_problem_sensor_->publish_state(problem);
+  }
 }
 
 void ProFlame2Component::set_radio_mode_(RadioMode mode) {
@@ -420,7 +425,7 @@ void ProFlame2Component::set_radio_mode_(RadioMode mode) {
 
 uint8_t ProFlame2Component::encode_cmd1_(const ProFlame2Command &s) {
   return (s.pilot_cpi ? 0x80 : 0x00) | ((s.light_level & 0x07) << 4) |
-         (s.thermostat ? 0x02 : 0x00) | (s.power ? 0x01 : 0x00);
+         (s.power ? 0x01 : 0x00);
 }
 
 uint8_t ProFlame2Component::encode_cmd2_(const ProFlame2Command &s) {
@@ -428,24 +433,7 @@ uint8_t ProFlame2Component::encode_cmd2_(const ProFlame2Command &s) {
          (s.aux_power ? 0x08 : 0x00) | (s.flame_level & 0x07);
 }
 
-void ProFlame2Component::transmit_command() {
-  if (!this->spi_ready_) {
-    ESP_LOGE(TAG, "SPI not ready, skipping transmission");
-    return;
-  }
-
-  const uint32_t now = millis();
-  if (now - this->last_transmission_ < MIN_TRANSMISSION_INTERVAL) {
-    return;
-  }
-
-  // If currently transmitting, just mark pending (latest state wins)
-  if (this->tx_state_ == TX_RUNNING || this->tx_repeat_left_ > 0) {
-    this->tx_pending_ = true;
-    return;
-  }
-
-  ESP_LOGD(TAG, "=== TRANSMIT DEBUG ===");
+void ProFlame2Component::transmit_command_() {
   ESP_LOGD(TAG,
            "State: Power=%d, Pilot=%s, Flame=%d, Fan=%d, Light=%d, Aux=%d, "
            "Secondary Flame=%d",
@@ -486,9 +474,6 @@ void ProFlame2Component::transmit_command() {
     memcpy(this->tx_buf_ + r * (single_len + gap_len), encoded, single_len);
   }
   this->tx_len_ = total_len;
-  this->tx_repeat_left_ = 0;  // handled by single contiguous burst
-
-  ESP_LOGD(TAG, "Sending single burst of %u bytes (%u repeats)", static_cast<unsigned>(this->tx_len_), static_cast<unsigned>(repeats));
 
   // Record ON before sending and OFF only once it has gone out (service_tx_),
   // so a crash in between can leave us wrongly believing the burner is on, but
@@ -498,35 +483,25 @@ void ProFlame2Component::transmit_command() {
     this->persist_state_(this->tx_command_);
   }
 
-  this->start_tx_(this->tx_buf_, this->tx_len_);
-  this->last_transmission_ = now;
+  this->start_tx_();
 }
 
-void ProFlame2Component::start_tx_(const uint8_t *data, size_t len) {
-  if (len == 0 || len > sizeof(this->tx_buf_)) {
-    ESP_LOGE(TAG, "TX buffer size invalid: %u", static_cast<unsigned>(len));
-    this->tx_state_ = TX_ERROR;
-    return;
-  }
-  ESP_LOGD(TAG, "TX start request: len=%u", static_cast<unsigned>(len));
-
-  // Ensure the TX register table is loaded. After learn-mode the chip is
-  // left in the RX register set (async serial, 17.24 kbaud, IOCFG0 wired
-  // to GDO0 data) — none of which work for our FIFO-based 2400-baud TX
-  // path. set_radio_mode_ short-circuits when already in TX mode, so this
-  // is free on the normal post-boot path.
+void ProFlame2Component::start_tx_() {
+  // After learn-mode the chip may still be on the RX register set, which can't
+  // send. Free when it is already in TX mode.
   this->set_radio_mode_(RadioMode::kTx);
 
-  // (If called from repeat loop, tx_buf_ is already populated; but safe to
-  // copy)
-  memcpy(this->tx_buf_, data, len);
-  this->tx_len_ = len;
   this->tx_pos_ = 0;
   this->tx_start_ms_ = millis();
+  this->last_transmission_ = this->tx_start_ms_;
+  if (!this->radio_ok_()) {
+    this->tx_failed_("radio not responding or not configured");
+    return;
+  }
   this->tx_state_ = TX_RUNNING;
 
   // Fixed packet length
-  this->write_register(CC1101_PKTLEN, static_cast<uint8_t>(len));
+  this->write_register(CC1101_PKTLEN, static_cast<uint8_t>(this->tx_len_));
 
   // Clean start
   this->send_strobe(CC1101_SIDLE);
@@ -534,133 +509,92 @@ void ProFlame2Component::start_tx_(const uint8_t *data, size_t len) {
 
   // Manual calibration before TX
   this->send_strobe(CC1101_SCAL);
-#ifdef USE_ESP_IDF
-  vTaskDelay(pdMS_TO_TICKS(5));
-#else
   delay(5);
-#endif
 
-  // Prime FIFO (up to 64 bytes)
-  const size_t first = std::min<size_t>(64, this->tx_len_);
+  this->fill_tx_fifo_(64);
+  this->send_strobe(CC1101_STX);
+  delay(2);
+  ESP_LOGD(TAG, "Sending %u bytes", static_cast<unsigned>(this->tx_len_));
+}
+
+void ProFlame2Component::fill_tx_fifo_(size_t free) {
+  const size_t chunk = std::min(free, this->tx_len_ - this->tx_pos_);
+  if (chunk == 0) {
+    return;
+  }
   this->enable();
   this->write_byte(CC1101_TXFIFO_BURST);
-  for (size_t i = 0; i < first; i++) {
-    this->write_byte(this->tx_buf_[i]);
+  for (size_t i = 0; i < chunk; i++) {
+    this->write_byte(this->tx_buf_[this->tx_pos_ + i]);
   }
   this->disable();
-  this->tx_pos_ = first;
-
-  // Start TX
-  this->send_strobe(CC1101_STX);
-#ifdef USE_ESP_IDF
-  vTaskDelay(pdMS_TO_TICKS(2));
-#else
-  delay(2);
-#endif
-
-  uint8_t marc = this->read_status_register(CC1101_MARCSTATE) & 0x1F;
-  uint8_t txb = this->read_status_register(CC1101_TXBYTES);
-  ESP_LOGD(TAG, "TX started: MARCSTATE=0x%02X TXBYTES=0x%02X", marc, txb);
+  this->tx_pos_ += chunk;
 }
 
 void ProFlame2Component::service_tx_() {
-  if (this->tx_state_ != TX_RUNNING) {
-    return;
-  }
-
-  const uint32_t now = millis();
   const uint8_t marc = this->read_status_register(CC1101_MARCSTATE) & 0x1F;
   const uint8_t txbytes_raw = this->read_status_register(CC1101_TXBYTES);
-  const bool underflow = (txbytes_raw & 0x80) != 0;
   const uint8_t txbytes = txbytes_raw & 0x7F;
 
-  if (underflow || marc == 0x16) {
-    ESP_LOGE(TAG, "TX error: MARCSTATE=0x%02X TXBYTES=0x%02X (underflow=%d)",
-             marc, txbytes_raw, underflow);
-    this->status_set_warning();
-    this->send_strobe(CC1101_SIDLE);
-    this->send_strobe(CC1101_SFTX);
-    this->tx_state_ = TX_ERROR;
-    this->tx_repeat_left_ = 0;
-    // Re-queue: current_state_ already holds the user's intent; the recovery
-    // branch in loop() will retry once MIN_TRANSMISSION_INTERVAL elapses.
-    this->send_pending_ = true;
-    this->buffer_dirty_ = true;
+  // A long loop iteration (display redraw, Wi-Fi) can starve the FIFO.
+  if ((txbytes_raw & 0x80) != 0 || marc == 0x16) {
+    this->tx_failed_("FIFO underflow");
+    return;
+  }
+  if (millis() - this->tx_start_ms_ > 2000) {
+    this->tx_failed_("timeout");
     return;
   }
 
-  if (now - this->tx_start_ms_ > 2000) {
-    ESP_LOGE(TAG, "TX timeout: MARCSTATE=0x%02X TXBYTES=%u pos=%u/%u", marc,
-             txbytes, static_cast<unsigned>(this->tx_pos_),
-             static_cast<unsigned>(this->tx_len_));
-    this->status_set_warning();
-    this->send_strobe(CC1101_SIDLE);
-    this->send_strobe(CC1101_SFTX);
-    this->tx_state_ = TX_ERROR;
-    this->tx_repeat_left_ = 0;
-    this->send_pending_ = true;
-    this->buffer_dirty_ = true;
+  this->fill_tx_fifo_(txbytes >= 64 ? 0 : 64 - txbytes);
+
+  // Done once everything was handed over, the FIFO is empty and the chip has
+  // gone back to IDLE. A chip that lost power looks the same, hence the check.
+  if (this->tx_pos_ < this->tx_len_ || txbytes != 0 || marc != 0x01) {
     return;
   }
+  if (!this->radio_ok_()) {
+    this->tx_failed_("radio lost power while sending");
+    return;
+  }
+  ESP_LOGD(TAG, "TX complete");
+  this->send_strobe(CC1101_SIDLE);
+  this->send_strobe(CC1101_SFTX);
+  this->tx_state_ = TX_IDLE;
+  this->tx_failures_ = 0;
+  this->last_radio_check_ms_ = millis();
+  this->last_sent_on_ = this->tx_command_.power;
+  this->on_sent_since_boot_ = this->tx_command_.power;
+  this->persist_state_(this->tx_command_);
+  this->set_radio_problem_(false);
+  this->status_clear_warning();
+}
 
-  // KEEP THIS REFILL LOGIC (this is your snippet — it stays)
-  if (this->tx_pos_ < this->tx_len_) {
-    const size_t free = (txbytes >= 64) ? 0 : (64 - txbytes);
-    if (free > 0) {
-      const size_t remaining = this->tx_len_ - this->tx_pos_;
-      const size_t chunk = std::min(free, remaining);
-
-      this->enable();
-      this->write_byte(CC1101_TXFIFO_BURST);  // TX FIFO burst write
-      for (size_t i = 0; i < chunk; i++) {
-        this->write_byte(this->tx_buf_[this->tx_pos_ + i]);
-      }
-      this->disable();
-      this->tx_pos_ += chunk;
-
-      ESP_LOGD(TAG,
-               "TX refill: wrote=%u free=%u txbytes=%u pos=%u/%u marc=0x%02X",
-               static_cast<unsigned>(chunk), static_cast<unsigned>(free),
-               txbytes, static_cast<unsigned>(this->tx_pos_),
-               static_cast<unsigned>(this->tx_len_), marc);
-      YIELD();
-    }
+void ProFlame2Component::tx_failed_(const char *reason) {
+  const uint32_t now = millis();
+  this->send_strobe(CC1101_SIDLE);
+  this->send_strobe(CC1101_SFTX);
+  this->tx_state_ = TX_ERROR;
+  this->send_pending_ = true;  // loop() resets the radio and tries again
+  if (this->tx_failures_ == 0) {
+    this->tx_failing_since_ms_ = now;
+  }
+  if (this->tx_failures_ < 255) {
+    this->tx_failures_++;
+  }
+  ESP_LOGW(TAG, "Transmit failed (%u in a row): %s", this->tx_failures_, reason);
+  this->status_set_warning();
+  if (this->tx_failures_ >= 3) {
+    this->set_radio_problem_(true);
   }
 
-  // Completion for fixed-length packet mode
-  if (this->tx_pos_ >= this->tx_len_ && txbytes == 0 &&
-      (marc == 0x01 || marc == 0x00)) {
-    this->send_strobe(CC1101_SIDLE);
-    this->send_strobe(CC1101_SFTX);
-    this->tx_state_ = TX_IDLE;
-    ESP_LOGD(TAG, "TX done: pos=%u len=%u", static_cast<unsigned>(this->tx_pos_),
-             static_cast<unsigned>(this->tx_len_));
-
-    // NOTE: tx_repeat_left_ is always 0 in normal operation; see transmit_command().
-    // Count down repeats
-    if (this->tx_repeat_left_ > 0) {
-      this->tx_repeat_left_--;
-    }
-
-    if (this->tx_repeat_left_ > 0) {
-      // schedule next repeat after a short gap
-      this->tx_next_repeat_ms_ = millis() + TX_REPEAT_GAP_MS;
-      ESP_LOGD(TAG, "TX repeat scheduled: left=%u gap=%ums",
-               this->tx_repeat_left_, TX_REPEAT_GAP_MS);
-      return;
-    }
-
-    ESP_LOGD(TAG, "TX complete (all repeats done)");
-    this->persist_state_(this->tx_command_);
-    this->on_sent_since_boot_ = this->tx_command_.power;
-    this->status_clear_warning();
-
-    // If something changed while we were blasting repeats, send latest state
-    // now
-    if (this->tx_pending_) {
-      this->tx_pending_ = false;
-      this->transmit_command();
-    }
+  // OFF is retried for as long as it takes. An ON isn't: the burner must not
+  // light hours later because a loose wire made contact. Doesn't apply if it
+  // is already lit as far as we know.
+  if (this->current_state_.power && !this->last_sent_on_ &&
+      now - this->tx_failing_since_ms_ >= UNDELIVERED_ON_LIMIT) {
+    ESP_LOGE(TAG, "Could not turn the fireplace on; giving up and sending OFF");
+    this->set_power(false);
   }
 }
 
@@ -683,7 +617,6 @@ void ProFlame2Component::set_power(bool state) {
     this->queue_send();
   } else {
     this->current_state_.power = state;
-    this->buffer_dirty_ = true;
     if (this->power_switch_) {
       this->power_switch_->publish_state(state);
     }
@@ -749,7 +682,6 @@ void ProFlame2Component::set_power(bool state) {
 void ProFlame2Component::set_pilot_mode(bool cpi_mode) {
   if (this->current_state_.pilot_cpi != cpi_mode) {
     this->current_state_.pilot_cpi = cpi_mode;
-    this->buffer_dirty_ = true;
     if (this->pilot_switch_) {
       this->pilot_switch_->publish_state(cpi_mode);
     }
@@ -764,7 +696,6 @@ void ProFlame2Component::set_flame_level(uint8_t level) {
   }
   if (this->current_state_.flame_level != level) {
     this->current_state_.flame_level = level;
-    this->buffer_dirty_ = true;
     if (this->flame_number_) {
       this->flame_number_->publish_state(level);
     }
@@ -779,7 +710,6 @@ void ProFlame2Component::set_fan_level(uint8_t level) {
   }
   if (this->current_state_.fan_level != level) {
     this->current_state_.fan_level = level;
-    this->buffer_dirty_ = true;
     if (this->fan_number_) {
       this->fan_number_->publish_state(level);
     }
@@ -813,7 +743,6 @@ void ProFlame2Component::set_light_level(uint8_t level) {
   }
   if (this->current_state_.light_level != level) {
     this->current_state_.light_level = level;
-    this->buffer_dirty_ = true;
     if (this->light_state_ != nullptr) {
       // Mirror level → light entity. brightness is level / 6 in 1/6 steps.
       auto call = this->light_state_->make_call();
@@ -874,7 +803,6 @@ void ProFlame2Light::write_state(light::LightState *state) {
 void ProFlame2Component::set_aux_power(bool state) {
   if (this->current_state_.aux_power != state) {
     this->current_state_.aux_power = state;
-    this->buffer_dirty_ = true;
     if (this->aux_switch_) {
       this->aux_switch_->publish_state(state);
     }
@@ -905,54 +833,12 @@ void ProFlame2Component::set_secondary_flame(bool state) {
   }
   if (this->current_state_.secondary_flame != state) {
     this->current_state_.secondary_flame = state;
-    this->buffer_dirty_ = true;
     if (this->secondary_flame_switch_) {
       this->secondary_flame_switch_->publish_state(state);
     }
     ESP_LOGI(TAG, "Secondary flame set to %s", state ? "ON" : "OFF");
     this->queue_send();
   }
-}
-
-void ProFlame2Component::set_thermostat(bool state) {
-  if (this->current_state_.thermostat != state) {
-    this->current_state_.thermostat = state;
-    this->buffer_dirty_ = true;
-    if (this->thermostat_switch_) {
-      this->thermostat_switch_->publish_state(state);
-    }
-    ESP_LOGI(TAG, "Thermostat set to %s", state ? "ON" : "OFF");
-    this->queue_send();
-  }
-}
-
-// DEBUG FUNCTIONS
-void ProFlame2Component::debug_minimal_tx() {
-  ESP_LOGI(TAG, "=== DEBUG: Sending minimal 23-byte test ===");
-  uint8_t test_data[23];
-  for (int i = 0; i < 23; i++) {
-    test_data[i] = (i % 2) ? 0x55 : 0xAA;
-  }
-
-  memcpy(this->tx_buf_, test_data, 23);
-  this->tx_len_ = 23;
-
-  this->start_tx_(this->tx_buf_, this->tx_len_);
-}
-
-void ProFlame2Component::debug_check_config() {
-  ESP_LOGI(TAG, "=== CC1101 Configuration Check ===");
-  uint8_t freq0 = this->read_register(CC1101_FREQ0);
-  uint8_t mdm4 = this->read_register(CC1101_MDMCFG4);
-  uint8_t mdm3 = this->read_register(CC1101_MDMCFG3);
-  uint8_t frend0 = this->read_register(CC1101_FREND0);
-  uint8_t pktlen = this->read_register(CC1101_PKTLEN);
-
-  ESP_LOGI(TAG, "FREQ0: 0x%02X (should be 0x89)", freq0);
-  ESP_LOGI(TAG, "MDMCFG4: 0x%02X (should be 0xF6)", mdm4);
-  ESP_LOGI(TAG, "MDMCFG3: 0x%02X (should be 0x83)", mdm3);
-  ESP_LOGI(TAG, "FREND0: 0x%02X (should be 0x11)", frend0);
-  ESP_LOGI(TAG, "PKTLEN: 0x%02X", pktlen);
 }
 
 bool ProFlame2Component::load_learned_state_() {
@@ -980,7 +866,7 @@ bool ProFlame2Component::load_learned_state_() {
     ESP_LOGW(TAG,
              "Learned NVS blob CRC mismatch (got 0x%08X, expected 0x%08X); "
              "ignoring",
-             blob.crc32, expected);
+             static_cast<unsigned>(blob.crc32), static_cast<unsigned>(expected));
     return false;
   }
 
@@ -996,8 +882,8 @@ bool ProFlame2Component::load_learned_state_() {
            "Loaded learned state from NVS: %s serial=0x%06X c1=0x%X d1=0x%X "
            "c2=0x%X d2=0x%X",
            this->is_extended_format() ? "extended" : "legacy",
-           this->serial_number_, this->ecc_c1_, this->ecc_d1_, this->ecc_c2_,
-           this->ecc_d2_);
+           static_cast<unsigned>(this->serial_number_), this->ecc_c1_,
+           this->ecc_d1_, this->ecc_c2_, this->ecc_d2_);
   return true;
 }
 
@@ -1020,7 +906,6 @@ bool ProFlame2Component::restore_state_() {
   this->current_state_ = ProFlame2Command{
       .pilot_cpi = (blob.cmd1 & 0x80) != 0,
       .light_level = level((blob.cmd1 >> 4) & 0x07),
-      .thermostat = false,
       .power = (blob.cmd1 & 0x01) != 0,
       .secondary_flame = (blob.cmd2 & 0x80) != 0,
       .fan_level = level((blob.cmd2 >> 4) & 0x07),
@@ -1029,6 +914,7 @@ bool ProFlame2Component::restore_state_() {
   this->remembered_light_level_ = level(blob.remembered_light);
   this->remembered_secondary_flame_ = blob.remembered_secondary != 0;
   this->saved_state_ = blob;
+  this->last_sent_on_ = this->current_state_.power;
   ESP_LOGI(TAG, "Restored last sent state: power=%s flame=%u fan=%u light=%u",
            this->current_state_.power ? "ON" : "OFF",
            this->current_state_.flame_level, this->current_state_.fan_level,
@@ -1069,6 +955,9 @@ void ProFlame2Component::publish_entities_() {
     // The burner isn't lit while power is off, whatever the next-on default is.
     this->secondary_flame_switch_->publish_state(s.power && s.secondary_flame);
   }
+  if (this->radio_problem_sensor_) {
+    this->radio_problem_sensor_->publish_state(this->radio_problem_);
+  }
   if (this->flame_number_) this->flame_number_->publish_state(s.flame_level);
   if (this->fan_number_) this->fan_number_->publish_state(s.fan_level);
   if (this->light_state_ != nullptr) {
@@ -1085,14 +974,16 @@ void ProFlame2Component::publish_entities_() {
 void ProFlame2Component::publish_diagnostic_sensors_() {
   if (this->serial_number_sensor_ != nullptr) {
     char buf[12];
-    snprintf(buf, sizeof(buf), "0x%06X", this->serial_number_ & 0x00FFFFFFu);
+    snprintf(buf, sizeof(buf), "0x%06X",
+             static_cast<unsigned>(this->serial_number_ & 0x00FFFFFFu));
     this->serial_number_sensor_->publish_state(buf);
   }
   if (this->ecc_constants_sensor_ != nullptr) {
     char buf[40] = "not used (extended remote)";
-    if (!this->is_extended_format())
+    if (!this->is_extended_format()) {
       snprintf(buf, sizeof(buf), "c1=0x%X d1=0x%X c2=0x%X d2=0x%X",
-             this->ecc_c1_, this->ecc_d1_, this->ecc_c2_, this->ecc_d2_);
+               this->ecc_c1_, this->ecc_d1_, this->ecc_c2_, this->ecc_d2_);
+    }
     this->ecc_constants_sensor_->publish_state(buf);
   }
   if (this->pairing_source_sensor_ != nullptr) {

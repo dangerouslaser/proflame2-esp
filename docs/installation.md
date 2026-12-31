@@ -9,8 +9,8 @@ control over what's baked into the binary.
 
 | Path | When to use it | What you get / give up |
 |---|---|---|
-| **[Web flasher](https://dangerouslaser.github.io/proflame2-esp/)** (T-Embed or generic ESP32 + CC1101) | You want to be running in 5 minutes; you're flashing a fresh board over USB. Chrome/Edge desktop only. | Per-build random API key + OTA password baked by CI, surfaced on the page for copy/paste into HA. Wi-Fi pushed via Improv-Wi-Fi after install. **No CLI, no Docker, no ESPHome install.** Trade-off: you can't change what's baked in until you OTA-reflash with your own YAML + secrets. |
-| **YAML + `esphome run`** (this guide) | You want to control your own secrets, encryption key, OTA password, or are running on hardware the web flasher doesn't have a manifest for. | Full control. Local edit-compile-flash loop. |
+| **[Web flasher](https://dangerouslaser.github.io/proflame2-esp/)** (T-Embed or generic ESP32 + CC1101) | You want to be running in 5 minutes; you're flashing a fresh board over USB. Chrome/Edge desktop only. | Per-build random API key baked by CI, surfaced on the page for copy/paste into HA. Wi-Fi pushed via Improv-Wi-Fi after install. **No CLI, no Docker, no ESPHome install.** Trade-off: you can't change what's baked in until you OTA-reflash with your own YAML + secrets. |
+| **YAML + `esphome run`** (this guide) | You want to control your own secrets and encryption key, or are running on hardware the web flasher doesn't have a manifest for. | Full control. Local edit-compile-flash loop. |
 
 If web-flasher fits, jump to it — the page handles everything below. The rest
 of this doc is for the YAML path.
@@ -49,8 +49,7 @@ the example:
 wifi_ssid: "your-network"
 wifi_password: "..."
 fireplace_remote_serial_number: "0x000000"   # placeholder; pair to learn
-fireplace_remote_api_key: "<base64-32B>"     # ESPHome native API key
-fireplace_remote_ota_password: "..."
+fireplace_remote_api_key: "<base64-32B>"     # Home Assistant connection and wireless updates
 fireplace_remote_wifi_ap_password: "..."
 fireplace_remote_web_password: "..."         # only if you keep web_server auth
 ```
@@ -63,6 +62,21 @@ Generate a fresh native API key with `openssl rand -base64 32`.
 esphome run proflame2_tembed.yaml      # T-Embed
 esphome run proflame2_fireplace.yaml   # generic ESP32
 ```
+
+### Updating an older device
+
+Wireless updates are encrypted with your API key. Firmware built before ESPHome
+2026.9 can't do that yet, so ESPHome stops with "Refusing to send the image in
+plaintext". For that one update, put the old setting back:
+
+```yaml
+ota:
+  - platform: esphome
+    password: !secret fireplace_remote_ota_password
+```
+
+Then change it back to `encryption:` and install again. Do this before moving to
+ESPHome 2027.3, which drops unencrypted updates altogether.
 
 ## 5. Pair
 
