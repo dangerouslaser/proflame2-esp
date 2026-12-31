@@ -65,6 +65,22 @@ struct ProFlame2LearnedState {
 static_assert(sizeof(ProFlame2LearnedState) == 22,
               "ProFlame2LearnedState layout must remain 22 bytes for NVS compat");
 
+// Last command the radio finished sending, kept in NVS so a reboot doesn't
+// make us believe a lit burner is off. Written by persist_state_().
+struct ProFlame2SavedState {
+  static constexpr uint16_t kCurrentVersion = 1;
+
+  uint16_t version;
+  uint8_t cmd1;              // same bit layout as on the wire
+  uint8_t cmd2;
+  uint8_t remembered_light;
+  uint8_t remembered_secondary;
+  uint8_t reserved[6];
+  uint32_t crc32;            // CRC-32/ISO-HDLC over all preceding bytes
+} __attribute__((packed));
+static_assert(sizeof(ProFlame2SavedState) == 16,
+              "ProFlame2SavedState layout must remain 16 bytes for NVS compat");
+
 class ProFlame2Component : public Component,
                            public spi::SPIDevice<spi::BIT_ORDER_MSB_FIRST,
                                                  spi::CLOCK_POLARITY_LOW,
@@ -103,6 +119,10 @@ class ProFlame2Component : public Component,
   }
 
   // Control methods
+  // Always transmits, even when the cached state already matches: we get no
+  // acknowledgement from the fireplace, so the cache can be wrong and an
+  // explicit OFF must never be swallowed. OFF also aborts an active learn
+  // flow, which would otherwise hold TX.
   void set_power(bool state);
   void set_pilot_mode(bool cpi_mode);
   void set_flame_level(uint8_t level);
@@ -112,6 +132,9 @@ class ProFlame2Component : public Component,
   void set_secondary_flame(bool state);
   void set_thermostat(bool state);
   void queue_send();
+  // False until the first loop() has pushed the restored state to the
+  // entities. The light ignores its own boot-time writes until then.
+  bool entities_synced() const { return this->entities_synced_; }
 
   // Switch components
   void set_power_switch(switch_::Switch *sw) { this->power_switch_ = sw; }
@@ -307,6 +330,14 @@ class ProFlame2Component : public Component,
   // sensors (if wired). Safe to call any time; no-op for unset sensors.
   void publish_diagnostic_sensors_();
 
+  // current_state_ <-> NVS. persist_state_ skips unchanged blobs, and forces a
+  // flash commit only when the power bit changes.
+  bool restore_state_();
+  void persist_state_(const ProFlame2Command &state);
+  void publish_entities_();
+  static uint8_t encode_cmd1_(const ProFlame2Command &s);
+  static uint8_t encode_cmd2_(const ProFlame2Command &s);
+
   // Switch the CC1101 between idle, TX-ready, and RX-ready register sets.
   // Idempotent — re-applying the current mode is a no-op. Always strobes SIDLE
   // first so callers don't need to worry about prior chip state. Does NOT
@@ -321,6 +352,9 @@ class ProFlame2Component : public Component,
 
   // Learn-mode helpers (implemented in proflame2_learn.cpp).
   void service_learn_();
+  // Leaves learn-mode for kFailed with the radio back in a transmit-ready
+  // state. Every failure path must go through here.
+  void learn_fail_();
   void on_packet_decoded_(const DecodedPacket &p);
   bool save_learned_state_(uint32_t serial, uint8_t c1, uint8_t d1,
                            uint8_t c2, uint8_t d2);
@@ -357,6 +391,9 @@ class ProFlame2Component : public Component,
   // it via get_config_source().
   ConfigSource config_source_{ConfigSource::kYaml};
   ESPPreferenceObject pref_learned_;
+  ESPPreferenceObject pref_state_;
+  ProFlame2SavedState saved_state_{};
+  bool entities_synced_{false};
 
   // Diagnostic text sensor exports (optional; nullptr when not wired in YAML).
   text_sensor::TextSensor *serial_number_sensor_{nullptr};
@@ -391,10 +428,14 @@ class ProFlame2Component : public Component,
 
   // Learn-mode state machine.
   static constexpr uint32_t kLearnTimeoutMs = 60000;
+  // TX is held while RX is active, so an unanswered confirm prompt has to
+  // expire too.
+  static constexpr uint32_t kLearnConfirmTimeoutMs = 60000;
   static constexpr uint32_t kLearnPersistedHoldMs = 2000;
   LearnState learn_state_{LearnState::kIdle};
   LearnCandidate learn_candidate_{};
   uint32_t learn_started_ms_{0};
+  uint32_t learn_converged_ms_{0};
   uint32_t learn_persisted_ms_{0};
   ProFlame2Decoder learn_decoder_{};
 
@@ -426,6 +467,7 @@ class ProFlame2Component : public Component,
   // TX state
   enum TxState : uint8_t { TX_IDLE = 0, TX_RUNNING = 1, TX_ERROR = 2 };
   TxState tx_state_{TX_IDLE};
+  ProFlame2Command tx_command_{};  // state encoded in the burst being sent
   uint8_t tx_buf_[160]{};
   size_t tx_len_{0};
   size_t tx_pos_{0};

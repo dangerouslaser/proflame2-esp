@@ -18,6 +18,11 @@ class ProFlame2Climate : public climate::Climate, public Component {
   void set_parent(ProFlame2Component *p) { parent_ = p; }
   void set_sensor(sensor::Sensor *s);
   void set_hysteresis(float h) { hysteresis_ = h; }
+  // How long Home Assistant may be unreachable before HEAT treats the
+  // temperature as lost and shuts the burner down. ESPHome keeps a sensor's
+  // last value across a disconnect, so NaN alone doesn't cover this. 0 turns
+  // the check off (for sensors read locally).
+  void set_ha_timeout(uint32_t ms) { ha_timeout_ms_ = ms; }
   void set_heat_flame_level(number::Number *n) { heat_flame_level_ = n; }
   void set_heat_fan_level(number::Number *n) { heat_fan_level_ = n; }
   void set_heat_light_level(number::Number *n) { heat_light_level_ = n; }
@@ -39,6 +44,10 @@ class ProFlame2Climate : public climate::Climate, public Component {
  protected:
   void control(const climate::ClimateCall &call) override;
   void run_hysteresis_();
+  void check_ha_link_();
+  // Power, light, secondary and fan off, without letting the heat-mode values
+  // replace the user's own light / secondary preferences.
+  void shut_down_();
   void apply_fan_level_(uint8_t level);
   climate::ClimateFanMode level_to_fan_mode_(uint8_t level);
 
@@ -57,7 +66,23 @@ class ProFlame2Climate : public climate::Climate, public Component {
   number::Number *heat_fan_level_{nullptr};
   number::Number *heat_light_level_{nullptr};
   switch_::Switch *heat_secondary_flame_{nullptr};
+  // After boot, how long a restored burner may stay lit waiting for the first
+  // temperature. Used when ha_timeout_ms_ is 0.
+  static constexpr uint32_t BOOT_GRACE_MS = 300000;
+
   float hysteresis_{0.5f};
+  uint32_t ha_timeout_ms_{300000};
+  uint32_t ha_last_seen_ms_{0};
+  bool ha_lost_{false};
+  bool feed_reported_{false};  // any value (NaN included) since boot
+
+  // Set while the burner is running because we lit it.
+  bool heat_started_{false};
+  uint8_t heat_light_applied_{0};
+  bool heat_secondary_applied_{false};
+  uint8_t user_light_{0};
+  bool user_secondary_{true};
+
   uint32_t last_eval_ms_{0};
   bool first_eval_{true};
 };

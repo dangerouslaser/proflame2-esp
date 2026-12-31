@@ -1,0 +1,368 @@
+// Runs the real component, climate and pairing code against esphome_stub.h and
+// checks what would go out over the air. Mostly: does the burner get switched
+// off when it should, and does nothing light it by surprise.
+
+#include "proflame2_cc1101.h"
+#include "proflame2_climate.h"
+#include "proflame2_entities.h"
+
+#include <iostream>
+#include <memory>
+
+using namespace esphome;
+using namespace esphome::proflame2;
+
+using LearnState = ProFlame2Component::LearnState;
+
+static int failures = 0;
+#define CHECK(cond)                                                          \
+  do {                                                                       \
+    if (!(cond)) {                                                           \
+      std::cout << "    FAILED line " << __LINE__ << ": " #cond "\n";        \
+      failures++;                                                            \
+    }                                                                        \
+  } while (0)
+
+struct Command {
+  uint8_t cmd1, cmd2;
+  bool power() const { return cmd1 & 1; }
+  int light() const { return (cmd1 >> 4) & 7; }
+  bool secondary() const { return cmd2 & 0x80; }
+  int fan() const { return (cmd2 >> 4) & 7; }
+  int flame() const { return cmd2 & 7; }
+};
+
+// Word n's data byte: 26 chips per word, data chips start at chip 4, and a 1 is
+// sent as "10".
+static uint8_t word_byte(const std::vector<uint8_t> &burst, size_t n) {
+  uint8_t v = 0;
+  for (size_t b = 0; b < 8; b++) {
+    const size_t chip = n * 26 + 4 + b * 2;
+    v = static_cast<uint8_t>((v << 1) | ((burst[chip / 8] >> (7 - chip % 8)) & 1));
+  }
+  return v;
+}
+
+static std::vector<Command> sent() {
+  std::vector<Command> out;
+  for (const auto &b : stub::radio.sent) out.push_back({word_byte(b, 3), word_byte(b, 4)});
+  return out;
+}
+static size_t sent_count() { return stub::radio.sent.size(); }
+
+// One powered-up device. Destroying it and making another is a reboot.
+struct Device {
+  ProFlame2Component radio;
+  ProFlame2Climate climate;
+  ProFlame2PowerSwitch power;
+  ProFlame2SecondaryFlameSwitch secondary;
+  ProFlame2FlameNumber flame;
+  ProFlame2FanNumber fan;
+  ProFlame2Light light_out;
+  light::LightState light{&light_out};
+  sensor::Sensor temperature;
+  InternalGPIOPin gdo0;
+
+  explicit Device(std::optional<climate::ClimateDeviceRestoreState> saved = {}) {
+    radio.set_serial_number(0x123456);
+    radio.set_gdo0_pin(&gdo0);
+    radio.set_power_switch(&power);
+    radio.set_secondary_flame_switch(&secondary);
+    radio.set_flame_number(&flame);
+    radio.set_fan_number(&fan);
+    radio.set_light_state(&light);
+    power.set_parent(&radio);
+    secondary.set_parent(&radio);
+    flame.set_parent(&radio);
+    fan.set_parent(&radio);
+    light_out.set_parent(&radio);
+    climate.set_parent(&radio);
+    climate.set_sensor(&temperature);
+    climate.saved = saved;
+    radio.setup();
+    climate.setup();
+  }
+  void run(uint32_t ms) {
+    const uint64_t end = stub::now_us + ms * 1000ull;
+    while (stub::now_us < end) {
+      light.loop();
+      radio.loop();
+      climate.loop();
+      stub::now_us += 1000;
+    }
+  }
+  void heat(float target) { climate.call({climate::CLIMATE_MODE_HEAT, target, {}}); }
+};
+
+static void factory_reset() {
+  stub::now_us = 1000000;
+  stub::ram.clear();
+  stub::flash.clear();
+  stub::radio = {};
+  api::api_server_instance.connected = true;
+}
+// Uptime restarts; only synced data survives a crash.
+static void reboot() {
+  stub::now_us = 1000000;
+  stub::ram = stub::flash;
+  stub::radio = {};
+}
+
+static void test_boot_is_silent() {
+  factory_reset();
+  Device d;
+  d.run(20000);
+  CHECK(sent_count() == 0);
+  CHECK(!d.power.state);
+}
+
+static void test_off_is_always_sent() {
+  factory_reset();
+  Device d;
+  d.run(1000);
+  d.power.write_state(false);
+  d.run(2000);
+  CHECK(sent_count() == 1);
+  CHECK(!sent().back().power());
+  d.climate.mode = climate::CLIMATE_MODE_HEAT;
+  d.climate.call({climate::CLIMATE_MODE_OFF, {}, {}});
+  d.run(2000);
+  CHECK(sent_count() == 2);
+  CHECK(!sent().back().power());
+}
+
+static void test_power_survives_crash() {
+  factory_reset();
+  {
+    Device d;
+    d.run(1000);
+    d.power.write_state(true);
+    d.flame.control(3);
+    d.radio.set_light_level(4);
+    d.run(2000);
+    CHECK(sent().back().power());
+    global_preferences->sync();
+  }
+  reboot();
+  {
+    Device d;
+    d.run(20000);
+    CHECK(sent_count() == 0);
+    CHECK(d.power.state);
+    CHECK(d.radio.current_state_.flame_level == 3);
+    CHECK(d.radio.current_state_.light_level == 4);
+    CHECK(d.light.remote_values.is_on());
+    d.power.write_state(false);
+    d.run(2000);
+    CHECK(sent_count() == 1);
+    CHECK(!sent().back().power());
+  }
+  reboot();
+  Device d;
+  d.run(1000);
+  CHECK(!d.power.state);
+}
+
+static void test_failed_off_is_not_recorded() {
+  factory_reset();
+  {
+    Device d;
+    d.run(1000);
+    d.power.write_state(true);
+    d.run(2000);
+    stub::radio.dead = true;
+    d.power.write_state(false);
+    d.run(5000);
+    CHECK(d.radio.warning);
+  }
+  reboot();
+  Device d;
+  d.run(1000);
+  CHECK(d.power.state);  // the fireplace never heard OFF
+}
+
+static void test_stuck_radio_recovers() {
+  factory_reset();
+  Device d;
+  d.run(1000);
+  d.power.write_state(true);
+  d.run(2000);
+  const int resets = stub::radio.resets;
+  stub::radio.stuck = true;
+  d.power.write_state(false);
+  d.run(6000);
+  CHECK(stub::radio.resets > resets);
+  CHECK(!sent().back().power());
+  CHECK(!d.radio.warning);
+}
+
+static void test_underflow_is_flushed() {
+  factory_reset();
+  Device d;
+  d.run(1000);
+  d.power.write_state(true);
+  d.run(2000);
+  stub::radio.underflow_next = true;
+  d.power.write_state(false);
+  while (!d.radio.warning) d.run(1);
+  CHECK(!stub::radio.underflow);  // the TX flush itself, before any reset
+  d.run(3000);
+  CHECK(!sent().back().power());
+}
+
+static void test_thermostat_cycle() {
+  factory_reset();
+  Device d;
+  d.run(1000);
+  d.radio.set_light_level(5);  // user preference while off
+  d.temperature.publish_state(18);
+  d.heat(21);
+  d.run(3000);
+  CHECK(sent().back().power());
+  CHECK(sent().back().light() == 0);
+  CHECK(!sent().back().secondary());
+  d.temperature.publish_state(22);
+  d.run(8000);
+  CHECK(!sent().back().power());
+  CHECK(sent().back().fan() == 0);
+  d.climate.call({climate::CLIMATE_MODE_OFF, {}, {}});
+  d.power.write_state(true);
+  d.run(3000);
+  CHECK(sent().back().light() == 5);   // user's settings are back
+  CHECK(sent().back().secondary());
+}
+
+static void test_unavailable_sensor_shuts_down() {
+  factory_reset();
+  Device d;
+  d.run(1000);
+  d.temperature.publish_state(18);
+  d.heat(21);
+  d.run(3000);
+  d.temperature.publish_state(NAN);
+  d.run(8000);
+  CHECK(!sent().back().power());
+}
+
+static void test_ha_outage_shuts_down() {
+  factory_reset();
+  Device d;
+  d.run(1000);
+  d.temperature.publish_state(18);
+  d.heat(21);
+  d.run(10000);
+  api::api_server_instance.connected = false;
+  d.run(240000);
+  CHECK(sent().back().power());  // short outages are ridden out
+  d.run(70000);
+  CHECK(!sent().back().power());
+  // Reconnecting must not relight from the old reading...
+  const size_t n = sent_count();
+  api::api_server_instance.connected = true;
+  d.run(20000);
+  CHECK(sent_count() == n);
+  // ...but a fresh one may.
+  d.temperature.publish_state(18);
+  d.run(8000);
+  CHECK(sent().back().power());
+}
+
+static void test_ha_timeout_can_be_disabled() {
+  factory_reset();
+  Device d;
+  d.climate.set_ha_timeout(0);
+  d.run(1000);
+  d.temperature.publish_state(18);
+  d.heat(21);
+  api::api_server_instance.connected = false;
+  d.run(3600000);
+  CHECK(sent().back().power());
+}
+
+static void test_reboot_while_heating() {
+  factory_reset();
+  const climate::ClimateDeviceRestoreState saved{climate::CLIMATE_MODE_HEAT, 21};
+  auto light_it = [] {
+    Device d;
+    d.run(1000);
+    d.temperature.publish_state(18);
+    d.heat(21);
+    d.run(3000);
+    CHECK(sent().back().power());
+  };
+  // Reading arrives: carry on, no off/on cycle, and still stop at target.
+  light_it();
+  reboot();
+  {
+    Device d{saved};
+    d.run(30000);
+    d.temperature.publish_state(18);
+    d.run(30000);
+    CHECK(sent_count() == 0);
+    d.temperature.publish_state(22);
+    d.run(8000);
+    CHECK(sent_count() == 1 && !sent().back().power());
+  }
+  // No reading ever arrives: shut down.
+  factory_reset();
+  light_it();
+  reboot();
+  api::api_server_instance.connected = false;
+  Device d{saved};
+  d.run(320000);
+  CHECK(sent_count() >= 1 && !sent().back().power());
+}
+
+static void test_off_cancels_pairing() {
+  factory_reset();
+  Device d;
+  d.run(1000);
+  d.power.write_state(true);
+  d.run(2000);
+  d.radio.learn_start();
+  CHECK(d.radio.get_learn_state() == LearnState::kListening);
+  d.run(1000);
+  d.power.write_state(false);
+  d.run(2000);
+  CHECK(d.radio.get_learn_state() == LearnState::kIdle);
+  CHECK(!sent().back().power());
+}
+
+static void test_pairing_timeout_releases_radio() {
+  factory_reset();
+  Device d;
+  d.run(1000);
+  d.radio.learn_start();
+  const int resets = stub::radio.resets;
+  d.run(62000);
+  CHECK(d.radio.get_learn_state() == LearnState::kFailed);
+  CHECK(stub::radio.resets == resets + 1);
+  d.power.write_state(true);
+  d.run(2000);
+  CHECK(sent_count() == 1 && sent().back().power());
+}
+
+int main() {
+  const std::pair<const char *, void (*)()> tests[] = {
+      {"boot transmits nothing", test_boot_is_silent},
+      {"OFF is always sent", test_off_is_always_sent},
+      {"burner state survives a crash", test_power_survives_crash},
+      {"an OFF that never went out isn't recorded", test_failed_off_is_not_recorded},
+      {"stuck radio is reset and OFF resent", test_stuck_radio_recovers},
+      {"FIFO underflow is flushed and OFF resent", test_underflow_is_flushed},
+      {"thermostat cycle keeps user settings", test_thermostat_cycle},
+      {"unavailable sensor shuts down", test_unavailable_sensor_shuts_down},
+      {"HA outage shuts down", test_ha_outage_shuts_down},
+      {"ha_timeout 0 disables the check", test_ha_timeout_can_be_disabled},
+      {"reboot while heating", test_reboot_while_heating},
+      {"OFF cancels pairing", test_off_cancels_pairing},
+      {"pairing timeout frees the radio", test_pairing_timeout_releases_radio},
+  };
+  for (const auto &[name, fn] : tests) {
+    const int before = failures;
+    std::cout << name << "\n";
+    fn();
+    std::cout << (failures == before ? "  ok\n" : "  FAIL\n");
+  }
+  return failures == 0 ? 0 : 1;
+}

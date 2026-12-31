@@ -64,10 +64,13 @@ jobs:
           # OTA password: 32 hex chars — easier on the eyes than base64
           # when copy-pasted, no special characters to wrangle.
           OTA_PASSWORD="$(openssl rand -hex 16)"
+          # Fallback hotspot password. Short, because people type it on a phone.
+          AP_PASSWORD="$(openssl rand -hex 5)"
 
           {
             echo "webflash_api_key: \"${API_KEY}\""
             echo "webflash_ota_password: \"${OTA_PASSWORD}\""
+            echo "webflash_ap_password: \"${AP_PASSWORD}\""
           } > secrets.yaml
 
           # Pass to later steps. Not masked — the values are intentionally
@@ -80,6 +83,7 @@ jobs:
             echo "ota_password<<EOF"
             echo "${OTA_PASSWORD}"
             echo "EOF"
+            echo "ap_password=${AP_PASSWORD}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Compile T-Embed firmware
@@ -92,6 +96,7 @@ jobs:
         env:
           API_KEY: ${{ steps.creds.outputs.api_key }}
           OTA_PASSWORD: ${{ steps.creds.outputs.ota_password }}
+          AP_PASSWORD: ${{ steps.creds.outputs.ap_password }}
         run: |
           set -euo pipefail
           mkdir -p _site/firmware
@@ -124,6 +129,7 @@ jobs:
           # base64 keys can contain / but not |.
           sed -i "s|__API_KEY__|${API_KEY}|g" _site/index.html
           sed -i "s|__OTA_PASSWORD__|${OTA_PASSWORD}|g" _site/index.html
+          sed -i "s|__AP_PASSWORD__|${AP_PASSWORD}|g" _site/index.html
 
           ls -la _site _site/firmware
 

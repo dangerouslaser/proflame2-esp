@@ -45,6 +45,9 @@ logger:
 # Shared per-build credentials with the T-Embed webflash build (same CI run
 # stamps both into the page from the same generated values).
 api:
+  # The default reboots the device after 15 min without Home Assistant. That
+  # helps nothing here, and the thermostat handles the outage itself.
+  reboot_timeout: 0s
   encryption:
     key: !secret webflash_api_key
 
@@ -55,6 +58,7 @@ ota:
 wifi:
   ap:
     ssid: "ProFlame2-Fireplace Setup"
+    password: !secret webflash_ap_password
 
 captive_portal:
 

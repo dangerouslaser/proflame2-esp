@@ -65,8 +65,8 @@ static const uint8_t CC1101_SCAL = 0x33;
 static const uint8_t CC1101_SRX = 0x34;
 static const uint8_t CC1101_STX = 0x35;
 static const uint8_t CC1101_SIDLE        = 0x36;
-static const uint8_t CC1101_SFTX         = 0x3A;  // Flush TX FIFO strobe
-static const uint8_t CC1101_SFRX         = 0x3B;  // Flush RX FIFO strobe
+static const uint8_t CC1101_SFTX         = 0x3B;  // Flush TX FIFO strobe
+static const uint8_t CC1101_SFRX         = 0x3A;  // Flush RX FIFO strobe
 static const uint8_t CC1101_TXFIFO_BURST = 0x7F;  // TX FIFO burst-write SPI address
 
 }  // namespace proflame2

@@ -45,14 +45,15 @@
 - **TX stalls / fireplace stops responding to commands after a while** →
   a long loop iteration (display redraw, WiFi housekeeping, learn-mode
   service) can underflow the CC1101's TX FIFO. The component
-  auto-recovers and now re-queues the dropped packet on the next loop
-  tick (see commit history); if you ever see persistent silence, a
-  power-cycle is the hard reset.
+  resets the radio and re-sends the dropped packet. Repeated `TX timeout`
+  lines mean the radio itself isn't responding: check wiring and power.
 - **Compile fails** → ESPHome ≥ 2026.9 needed (climate feature flags, the
   `mipi_spi` display and `channel_colors`). The climate entity also requires the ESP-IDF framework (Arduino is
   untested here).
 - **Climate stays cold / `Temperature unavailable; shutting fireplace down`
-  in logs** → the example YAMLs reference a HA template helper named
+  in logs** → either HA was unreachable for longer than `ha_timeout`
+  ([details](climate.md#3-what-happens-if-the-helper-is-missing-or-broken)), or
+  the helper is missing: the example YAMLs reference a HA template helper named
   `sensor.fireplace_room_temperature` for the room temperature feed. If you
   haven't created it (or named yours differently), the climate has nothing
   to read and fails safe by dropping the burner. See

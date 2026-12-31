@@ -105,6 +105,7 @@ CONF_PAIR_CONFIRM = "pair_confirm"
 CONF_PAIR_CANCEL = "pair_cancel"
 CONF_CLIMATE = "climate"
 CONF_HYSTERESIS = "hysteresis"
+CONF_HA_TIMEOUT = "ha_timeout"
 CONF_HEAT_FLAME_LEVEL = "heat_flame_level"
 CONF_HEAT_FAN_LEVEL = "heat_fan_level"
 CONF_HEAT_LIGHT_LEVEL = "heat_light_level"
@@ -172,7 +173,13 @@ LIGHT_SCHEMA = light.light_schema(ProFlame2Light, light.LightType.BRIGHTNESS_ONL
 CLIMATE_SCHEMA = climate.climate_schema(ProFlame2Climate).extend(
     {
         cv.Required(CONF_SENSOR): cv.use_id(sensor.Sensor),
-        cv.Optional(CONF_HYSTERESIS, default="0.5°C"): cv.temperature,
+        # A difference, not a reading: cv.temperature would turn "1°F" into -17.2.
+        cv.Optional(CONF_HYSTERESIS, default="0.5°C"): cv.All(
+            cv.temperature_delta, cv.Range(min=0.1, max=5.0)
+        ),
+        cv.Optional(
+            CONF_HA_TIMEOUT, default="5min"
+        ): cv.positive_time_period_milliseconds,
     }
 )
 
@@ -435,6 +442,7 @@ async def to_code(config):
         sens = await cg.get_variable(conf[CONF_SENSOR])
         cg.add(clim.set_sensor(sens))
         cg.add(clim.set_hysteresis(conf[CONF_HYSTERESIS]))
+        cg.add(clim.set_ha_timeout(conf[CONF_HA_TIMEOUT]))
         if heat_flame_num is not None:
             cg.add(clim.set_heat_flame_level(heat_flame_num))
         if heat_fan_num is not None:

@@ -65,6 +65,9 @@ logger:
 # it to secrets.yaml right before compile, and stamps the same string into
 # the GitHub Pages flasher UI for users to Copy → paste into HA.
 api:
+  # The default reboots the device after 15 min without Home Assistant. That
+  # helps nothing here, and the thermostat handles the outage itself.
+  reboot_timeout: 0s
   encryption:
     key: !secret webflash_api_key
 
@@ -75,11 +78,13 @@ ota:
     password: !secret webflash_ota_password
 
 # WiFi credentials are pushed by the browser via Improv-WiFi over USB serial
-# right after the install completes. The fallback AP only ever fires if both
-# Improv provisioning is skipped AND no creds were saved.
+# right after the install completes. The fallback AP comes up whenever Wi-Fi
+# stays unreachable, and the web UI on it can light the burner, so it needs a
+# password.
 wifi:
   ap:
     ssid: "ProFlame2-TEmbed Setup"
+    password: !secret webflash_ap_password
 
 captive_portal:
 
