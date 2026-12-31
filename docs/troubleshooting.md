@@ -48,8 +48,8 @@
   auto-recovers and now re-queues the dropped packet on the next loop
   tick (see commit history); if you ever see persistent silence, a
   power-cycle is the hard reset.
-- **Compile fails** → ESPHome ≥ 2024.7 needed for the climate fan-mode work;
-  the climate entity also requires the ESP-IDF framework (Arduino is
+- **Compile fails** → ESPHome ≥ 2026.9 needed (climate feature flags, the
+  `mipi_spi` display and `channel_colors`). The climate entity also requires the ESP-IDF framework (Arduino is
   untested here).
 - **Climate stays cold / `Temperature unavailable; shutting fireplace down`
   in logs** → the example YAMLs reference a HA template helper named
@@ -61,7 +61,7 @@
 - **Light won't turn on** → by design, only when `power` is on. You can
   pre-dial a level while power is off, though — it'll apply on the next
   power-on. See [entities.md → State restoration](entities.md#state-restoration).
-- **WS2812 strip shows blue when expecting orange/red** → check `rgb_order:`
+- **WS2812 strip shows blue when expecting orange/red** → check `channel_colors:`
   in YAML. ESPHome's `chipset: WS2812` driver expects native GRB order on
   the wire, even though the LilyGo example claims GBR (that refers to
   FastLED's internal ordering, not the chip's wire format).
