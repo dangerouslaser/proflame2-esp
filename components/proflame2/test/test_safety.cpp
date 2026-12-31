@@ -1,6 +1,7 @@
 // Runs the real component, climate and pairing code against esphome_stub.h and
 // checks what would go out over the air. Mostly: does the burner get switched
-// off when it should, and does nothing light it by surprise.
+// off when it should, and does nothing light it by surprise. Also pairs from
+// simulated remote signals.
 
 #include "proflame2_cc1101.h"
 #include "proflame2_climate.h"
@@ -342,6 +343,130 @@ static void test_pairing_timeout_releases_radio() {
   CHECK(sent_count() == 1 && sent().back().power());
 }
 
+// Presses a button on a remote near the device: 5 copies as edges on GDO0.
+static void press(Device &d, const PacketFields &f) {
+  uint8_t bytes[kExtendedPacketBytes];
+  const size_t n = encode_packet(f, bytes);
+  bool level = false;
+  auto chip = [&](bool c) {
+    if (c != level) {
+      d.gdo0.edge(c);
+      level = c;
+    }
+    stub::now_us += ProFlame2Decoder::kHalfBitUs;
+  };
+  for (int copy = 0; copy < 5; copy++) {
+    for (size_t i = 0; i < n * 8; i++) chip((bytes[i / 8] >> (7 - i % 8)) & 1);
+    for (int i = 0; i < 10; i++) chip(false);
+    d.radio.loop();
+  }
+  stub::now_us += 20000;
+  d.gdo0.edge(true);  // noise after the burst
+  stub::now_us += 300;
+  d.gdo0.edge(false);
+  d.run(200);
+}
+
+static PacketFields remote(PacketFormat format, uint8_t cmd1, uint8_t cmd2) {
+  PacketFields f;
+  f.format = format;
+  f.serial = 0xC0FFEE;
+  f.cmd1 = cmd1;
+  f.cmd2 = cmd2;
+  f.c1 = 3; f.d1 = 9; f.c2 = 12; f.d2 = 6;
+  return f;
+}
+
+static std::vector<uint8_t> first_copy(size_t n) {
+  const auto &b = stub::radio.sent.back();
+  return {b.begin(), b.begin() + static_cast<long>(n)};
+}
+
+static void test_pair_legacy() {
+  factory_reset();
+  Device d;
+  d.run(1000);
+  d.radio.learn_start();
+  press(d, remote(PacketFormat::kLegacy, 0x01, 0x16));
+  // One press can't validate the ECC constants.
+  CHECK(d.radio.get_learn_state() == LearnState::kCapturing);
+  press(d, remote(PacketFormat::kLegacy, 0x11, 0x16));
+  press(d, remote(PacketFormat::kLegacy, 0x11, 0x15));
+  CHECK(d.radio.get_learn_state() == LearnState::kConverged);
+  CHECK(d.radio.learn_confirm());
+  CHECK(!d.radio.is_extended_format());
+  d.run(3000);
+  d.power.write_state(true);
+  d.run(3000);
+  uint8_t want[kExtendedPacketBytes];
+  const auto c = sent().back();
+  const size_t n = encode_packet(remote(PacketFormat::kLegacy, c.cmd1, c.cmd2), want);
+  CHECK(stub::radio.sent.back().size() == 125);
+  CHECK(first_copy(n) == std::vector<uint8_t>(want, want + n));
+}
+
+static void test_pair_extended() {
+  factory_reset();
+  {
+    Device d;
+    d.run(1000);
+    d.radio.learn_start();
+    press(d, remote(PacketFormat::kExtended, 0x09, 0x16));  // bit 3 set
+    CHECK(d.radio.get_learn_state() == LearnState::kConverged);
+    CHECK(d.radio.learn_confirm());
+  }
+  reboot();
+  Device d;
+  CHECK(d.radio.is_extended_format());
+  CHECK(d.radio.get_serial_number() == 0xC0FFEE);
+  d.run(1000);
+  d.power.write_state(true);
+  d.run(3000);
+  CHECK(sent().back().power());
+  CHECK(sent().back().cmd1 & 0x08);
+  uint8_t want[kExtendedPacketBytes];
+  const auto c = sent().back();
+  const size_t n = encode_packet(remote(PacketFormat::kExtended, c.cmd1, c.cmd2), want);
+  CHECK(stub::radio.sent.back().size() == 170);
+  CHECK(first_copy(n) == std::vector<uint8_t>(want, want + n));
+  d.power.write_state(false);
+  d.run(3000);
+  CHECK(!sent().back().power());
+}
+
+static void test_resend() {
+  constexpr uint32_t MINUTE = 60000;
+  // Off by default.
+  factory_reset();
+  {
+    Device d;
+    d.power.write_state(true);
+    d.run(120 * MINUTE);
+    CHECK(sent_count() == 1);
+  }
+  factory_reset();
+  {
+    Device d;
+    d.radio.set_resend_interval(10 * MINUTE);
+    d.run(30 * MINUTE);
+    CHECK(sent_count() == 0);
+    d.power.write_state(true);
+    d.run(35 * MINUTE);
+    CHECK(sent_count() == 4 && sent().back().power());
+    global_preferences->sync();
+  }
+  reboot();
+  // A burner that is only remembered as on is never resent: it may have been
+  // turned off at the wall since.
+  Device d;
+  d.radio.set_resend_interval(10 * MINUTE);
+  d.run(60 * MINUTE);
+  CHECK(d.power.state && sent_count() == 0);
+  d.power.write_state(false);
+  d.run(60 * MINUTE);
+  CHECK(sent_count() == 1 && !sent().back().power());
+}
+
 int main() {
   const std::pair<const char *, void (*)()> tests[] = {
       {"boot transmits nothing", test_boot_is_silent},
@@ -357,6 +482,9 @@ int main() {
       {"reboot while heating", test_reboot_while_heating},
       {"OFF cancels pairing", test_off_cancels_pairing},
       {"pairing timeout frees the radio", test_pairing_timeout_releases_radio},
+      {"pair with a legacy remote", test_pair_legacy},
+      {"pair with an extended remote", test_pair_extended},
+      {"resend interval", test_resend},
   };
   for (const auto &[name, fn] : tests) {
     const int before = failures;

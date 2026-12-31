@@ -36,12 +36,18 @@
   the on-device learn flow inverts each packet's checksum to recover the
   per-remote `(c, d)` constants, then validates that *different* button
   presses (different `cmd_byte`s) all invert to the same `(c, d)`. If they
-  don't, the standard ProFlame inversion formula doesn't fit your remote —
-  most likely a protocol variant with different word order or XOR pattern.
+  don't, the standard ProFlame inversion formula doesn't fit your remote.
+  Firmware from before extended-remote support usually did this with an
+  [extended remote](protocol.md#extended-remotes), so update and pair again. If
+  it still happens, your remote uses a variant we don't know yet.
   Workaround: capture two distinct button presses with rtl_433 / OMG and
   open an issue with the raw cmd/chk bytes — see the
   [SDR pairing flow](pairing-sdr.md). The error log line includes both
   presses' full data so you can reproduce the analysis offline.
+- **Fireplace turns off by itself after about an hour** → some fireplaces
+  reportedly shut down when they hear nothing for 60 minutes, and the OEM remote
+  normally keeps them awake. Set `resend_interval`, but read
+  [the warning](installation.md#resend-interval) first.
 - **TX stalls / fireplace stops responding to commands after a while** →
   a long loop iteration (display redraw, WiFi housekeeping, learn-mode
   service) can underflow the CC1101's TX FIFO. The component

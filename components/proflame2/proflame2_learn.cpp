@@ -63,7 +63,7 @@ bool ProFlame2Component::learn_confirm() {
   }
 
   const auto &c = this->learn_candidate_;
-  const bool ok = this->save_learned_state_(c.serial, c.c1, c.d1, c.c2, c.d2);
+  const bool ok = this->save_learned_state_(c);
   this->stop_rx_capture();
 
   // Bring the CC1101 back to the same clean register set setup() leaves it
@@ -86,14 +86,17 @@ bool ProFlame2Component::learn_confirm() {
   this->ecc_d1_ = c.d1 & 0x0F;
   this->ecc_c2_ = c.c2 & 0x0F;
   this->ecc_d2_ = c.d2 & 0x0F;
+  this->set_extended_format(c.format == PacketFormat::kExtended);
+  this->cmd1_extra_ = c.cmd1_extra;
   this->config_source_ = ConfigSource::kNvsLearned;
 
   this->learn_state_ = LearnState::kPersisted;
   this->learn_persisted_ms_ = millis();
   this->publish_diagnostic_sensors_();
   ESP_LOGI(TAG_LEARN,
-           "Learned values committed: serial=0x%06X c1=0x%X d1=0x%X "
+           "Learned values committed: %s serial=0x%06X c1=0x%X d1=0x%X "
            "c2=0x%X d2=0x%X",
+           this->is_extended_format() ? "extended" : "legacy",
            this->serial_number_, this->ecc_c1_, this->ecc_d1_, this->ecc_c2_,
            this->ecc_d2_);
   return true;
@@ -103,7 +106,9 @@ namespace {
 void seed_candidate_(ProFlame2Component::LearnCandidate &c,
                      const DecodedPacket &p) {
   c = ProFlame2Component::LearnCandidate{};
+  c.format = p.format;
   c.serial = p.serial;
+  c.cmd1_extra = p.format == PacketFormat::kExtended ? (p.cmd1 & 0x08) : 0;
   c.c1 = p.c1; c.d1 = p.d1; c.c2 = p.c2; c.d2 = p.d2;
   c.cmd1.seed(p.cmd1);
   c.cmd2.seed(p.cmd2);
@@ -121,6 +126,28 @@ void ProFlame2Component::on_packet_decoded_(const DecodedPacket &p) {
 
   auto &c = this->learn_candidate_;
 
+  if (p.format == PacketFormat::kExtended) {
+    // The digests cover every byte and nothing is inferred from them, so
+    // agreement between copies is enough; no need for different buttons.
+    if (c.valid_packet_count == 0 || c.format != p.format || c.serial != p.serial) {
+      seed_candidate_(c, p);
+      this->learn_state_ = LearnState::kCapturing;
+    } else {
+      c.valid_packet_count++;
+    }
+    ESP_LOGI(TAG_LEARN, "Extended packet %u/%u: serial=0x%06X cmd1=0x%02X cmd2=0x%02X",
+             c.valid_packet_count, kLearnMinPackets,
+             static_cast<unsigned>(p.serial), p.cmd1, p.cmd2);
+    if (c.valid_packet_count >= kLearnMinPackets) {
+      this->learn_state_ = LearnState::kConverged;
+      this->learn_converged_ms_ = millis();
+      ESP_LOGI(TAG_LEARN,
+               "CONVERGED — awaiting user confirm: serial=0x%06X (extended remote)",
+               static_cast<unsigned>(c.serial));
+    }
+    return;
+  }
+
   if (c.valid_packet_count == 0) {
     seed_candidate_(c, p);
     this->learn_state_ = LearnState::kCapturing;
@@ -132,7 +159,7 @@ void ProFlame2Component::on_packet_decoded_(const DecodedPacket &p) {
     return;
   }
 
-  if (p.serial != c.serial) {
+  if (p.serial != c.serial || p.format != c.format) {
     // Different remote (or framing artifact picking up a different burst).
     // Reseed from the new packet — same authoritative-restart behavior we've
     // always had. Doesn't indicate a formula problem, just that a second
@@ -238,20 +265,22 @@ void ProFlame2Component::service_learn_() {
   // kFailed: wait for user input. RX is off, so commands still go out.
 }
 
-bool ProFlame2Component::save_learned_state_(uint32_t serial, uint8_t c1,
-                                             uint8_t d1, uint8_t c2,
-                                             uint8_t d2) {
+bool ProFlame2Component::save_learned_state_(const LearnCandidate &c) {
   // pref_learned_ is initialized by load_learned_state_() in setup(); by the
   // time the user reaches a learn_confirm we're guaranteed it's wired up.
   ProFlame2LearnedState blob{};
   blob.version = ProFlame2LearnedState::kCurrentVersion;
   blob.flags = ProFlame2LearnedState::kFlagValid;
-  blob.serial = serial & 0x00FFFFFFu;
-  blob.c1 = c1 & 0x0F;
-  blob.d1 = d1 & 0x0F;
-  blob.c2 = c2 & 0x0F;
-  blob.d2 = d2 & 0x0F;
-  // reserved[6] zero-init from {} above.
+  if (c.format == PacketFormat::kExtended) {
+    blob.flags |= ProFlame2LearnedState::kFlagExtended;
+  }
+  blob.serial = c.serial & 0x00FFFFFFu;
+  blob.c1 = c.c1 & 0x0F;
+  blob.d1 = c.d1 & 0x0F;
+  blob.c2 = c.c2 & 0x0F;
+  blob.d2 = c.d2 & 0x0F;
+  blob.cmd1_extra = c.cmd1_extra;
+  // reserved zero-init from {} above.
 
   // CRC over everything except the trailing crc32 field. Same routine that
   // load_learned_state_() uses for verification.

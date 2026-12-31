@@ -29,6 +29,9 @@ Total time: about 30 seconds.
    which side still needs a press ("Press POWER / LIGHT / PILOT" or "Press
    FLAME / FAN / SEC").
 
+   *Extended remote?* If the screen says "extended", skip this: a single button
+   press is enough.
+
    *Why both?* Inside one button press the remote sends ~5 byte-identical
    repeats, so "3 packets agree" by itself is tautological. Diversity on
    both `cmd1` and `cmd2` is what actually validates that the inversion

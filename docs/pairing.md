@@ -9,6 +9,10 @@ you need either to recover those values from your existing OEM remote ("clone"
 the remote) or to teach the fireplace receiver to trust the ESP32 as a *new*
 remote ("replace" the OEM remote).
 
+Newer "extended" remotes have no ECC constants, only the serial number. Learn-mode
+recognises them by itself, so the steps are the same but shorter: one button
+press is usually enough.
+
 ## Pick a flow
 
 | Flow | Hardware required | Effort | Result |
@@ -88,7 +92,9 @@ This is a gas appliance, so the on-device learn-mode applies multiple checks
 before letting you commit:
 
 - 3+ valid packets within a single 60 s capture window.
-- All packets agree on serial AND all four ECC constants byte-for-byte.
+- All packets agree on serial AND (legacy remotes) all four ECC constants.
+- Extended remotes skip the next two checks. Each of their packets carries a
+  checksum over all of its contents, so there are no constants to validate.
 - **At least 2 distinct `cmd1` values AND 2 distinct `cmd2` values** all
   invert to the same `(c, d)`. Within one button press the OEM remote sends
   ~5 byte-identical repeats, so "3 packets agree" alone proves nothing —

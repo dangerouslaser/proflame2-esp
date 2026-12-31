@@ -7,6 +7,9 @@
 //   - decoder rejects when one bit is flipped (parity catches it)
 //   - decoder rejects when one chip is dropped (Manchester violation)
 //   - two repeated packets in the same chip stream both decode
+//   - extended packets: decoded, never mistaken for legacy ones
+//   - encoder output decodes back to the same fields
+//   - noise blips inside pulses don't lose the packet
 //   - timing-driven path: chips → edges with realistic ±40% jitter, decoded
 //
 // Tests use the existing public API plus the static helpers that the device
@@ -22,6 +25,9 @@
 #include <random>
 
 using esphome::proflame2::DecodedPacket;
+using esphome::proflame2::encode_packet;
+using esphome::proflame2::PacketFields;
+using esphome::proflame2::PacketFormat;
 using esphome::proflame2::ProFlame2Decoder;
 
 #define TEST_FAIL(fmt, ...)                                                    \
@@ -102,7 +108,47 @@ std::vector<bool> encode_packet_chips(uint32_t serial, uint8_t cmd1,
   encode_word_chips(cmd2, false, chips);
   encode_word_chips(chk1, false, chips);
   encode_word_chips(chk2, false, chips);
+  // Silence between copies. The decoder needs to see it: without it, more
+  // words could still follow.
+  chips.insert(chips.end(), 12, false);
   return chips;
+}
+
+std::vector<bool> encode_words(const std::vector<uint8_t> &words) {
+  std::vector<bool> chips;
+  for (size_t i = 0; i < words.size(); i++) {
+    encode_word_chips(words[i], i == 0, chips);
+  }
+  chips.insert(chips.end(), 12, false);
+  return chips;
+}
+
+std::vector<uint8_t> extended_words(uint32_t serial, uint8_t cmd1, uint8_t cmd2,
+                                    uint8_t setpoint, uint16_t room_x10) {
+  std::vector<uint8_t> w = {static_cast<uint8_t>(serial >> 16),
+                            static_cast<uint8_t>(serial >> 8),
+                            static_cast<uint8_t>(serial),
+                            cmd1,
+                            cmd2,
+                            setpoint,
+                            static_cast<uint8_t>(room_x10),
+                            static_cast<uint8_t>(room_x10 >> 8)};
+  uint8_t odd, even;
+  esphome::proflame2::extended_digests(w.data(), odd, even);
+  w.push_back(odd);
+  w.push_back(even);
+  return w;
+}
+
+std::vector<DecodedPacket> decode_chips(const std::vector<bool> &chips) {
+  ProFlame2Decoder d;
+  std::vector<DecodedPacket> out;
+  for (bool c : chips) {
+    if (d.ingest_chip(c) == ProFlame2Decoder::Status::kPacketReady) {
+      out.push_back(d.get_packet());
+    }
+  }
+  return out;
 }
 
 // Convert a chip stream into edge timestamps, one per level transition.
@@ -131,12 +177,9 @@ std::vector<Edge> chips_to_edges(const std::vector<bool> &chips,
     }
     t += ProFlame2Decoder::kHalfBitUs;
   }
-  // Always emit a synthetic closing edge — the decoder needs an edge AFTER
-  // the last chip's slot to compute its duration. In real RF, the carrier
-  // staying LOW is "no edge", but the decoder also has a timeout that
-  // achieves the same effect; the synthetic edge here just makes the test
-  // deterministic.
-  edges.push_back({t, !prev});
+  // The decoder only learns how long the last run was from the edge after it.
+  // Close with a real burst-ending silence; on air, noise provides that edge.
+  edges.push_back({t + 2 * ProFlame2Decoder::kBurstEndGapUs, !prev});
   return edges;
 }
 
@@ -269,6 +312,113 @@ TEST(round_trip_via_edges_with_jitter) {
   }
   EXPECT(st == ProFlame2Decoder::Status::kPacketReady,
          "edge-mode decode failed under realistic jitter");
+}
+
+TEST(decodes_repeats_without_a_gap) {
+  auto a = encode_packet_chips(0x320A02u, 0x83, 0x40, 0x08, 0x0E, 0x0B, 0x07);
+  a.resize(ProFlame2Decoder::kChipsPerPacket);
+  const auto b = encode_packet_chips(0x320A02u, 0x84, 0x41, 8, 0x0E, 0x0B, 7);
+  a.insert(a.end(), b.begin(), b.end());
+  EXPECT(decode_chips(a).size() == 2, "expected both packets");
+}
+
+TEST(decodes_extended_packets) {
+  // Same command at different temperatures. Read as legacy packets these would
+  // give ECC constants that change with the temperature.
+  for (uint16_t room = 150; room < 300; room = static_cast<uint16_t>(room + 7)) {
+    const auto got = decode_chips(
+        encode_words(extended_words(0xABCDEFu, 0x21, 0x43, 21, room)));
+    EXPECT(got.size() == 1, "room=%u: got %zu packets", unsigned{room}, got.size());
+    EXPECT(got[0].format == PacketFormat::kExtended, "wrong format");
+    EXPECT(got[0].serial == 0xABCDEFu, "serial mismatch");
+    EXPECT(got[0].cmd1 == 0x21 && got[0].cmd2 == 0x43, "command mismatch");
+    EXPECT(got[0].c1 == 0 && got[0].d2 == 0, "extended packets have no ECC");
+  }
+}
+
+TEST(damaged_extended_packet_is_never_legacy) {
+  const auto good = encode_words(extended_words(0xABCDEFu, 0x21, 0x43, 21, 215));
+  // Any single wrong chip, including one that hides the 8th word's sync.
+  for (size_t i = 0; i < ProFlame2Decoder::kChipsPerExtendedPacket; i++) {
+    auto bad = good;
+    bad[i] = !bad[i];
+    EXPECT(decode_chips(bad).empty(), "accepted with chip %zu flipped", i);
+  }
+  // Valid words, wrong digest.
+  auto words = extended_words(0xABCDEFu, 0x21, 0x43, 21, 215);
+  words[8] ^= 0x01;
+  EXPECT(decode_chips(encode_words(words)).empty(), "bad digest accepted");
+  // Cut off after each word.
+  for (size_t n = 8; n < ProFlame2Decoder::kExtendedWordCount; n++) {
+    words = extended_words(0xABCDEFu, 0x21, 0x43, 21, 215);
+    words.resize(n);
+    EXPECT(decode_chips(encode_words(words)).empty(), "accepted %zu words", n);
+  }
+}
+
+TEST(encoder_round_trips) {
+  for (int extended = 0; extended < 2; extended++) {
+    for (unsigned cmd = 0; cmd < 0x10000u; cmd += 0x35u) {
+      PacketFields f;
+      f.format = extended ? PacketFormat::kExtended : PacketFormat::kLegacy;
+      f.serial = 0xC0FFEEu;
+      f.cmd1 = static_cast<uint8_t>(cmd >> 8);
+      f.cmd2 = static_cast<uint8_t>(cmd);
+      f.c1 = 3; f.d1 = 9; f.c2 = 12; f.d2 = 6;
+      uint8_t bytes[esphome::proflame2::kExtendedPacketBytes];
+      const size_t n = encode_packet(f, bytes);
+      std::vector<bool> chips;
+      for (size_t i = 0; i < n * 8; i++) {
+        chips.push_back((bytes[i / 8] >> (7 - i % 8)) & 1);
+      }
+      chips.insert(chips.end(), 8, false);
+      const auto got = decode_chips(chips);
+      EXPECT(got.size() == 1, "cmd=%04X got %zu packets", cmd, got.size());
+      EXPECT(got[0].format == f.format, "wrong format");
+      EXPECT(got[0].serial == f.serial, "serial mismatch");
+      EXPECT(got[0].cmd1 == f.cmd1 && got[0].cmd2 == f.cmd2, "cmd mismatch");
+      EXPECT(extended || (got[0].c1 == 3 && got[0].d1 == 9 &&
+                          got[0].c2 == 12 && got[0].d2 == 6), "ECC mismatch");
+    }
+  }
+}
+
+TEST(survives_noise_blips) {
+  // Break up a tenth of all pulses with a 20-80 us blip. Every copy should
+  // still decode, in both formats.
+  for (int extended = 0; extended < 2; extended++) {
+    std::vector<bool> chips;
+    for (int copy = 0; copy < 5; copy++) {
+      const auto one =
+          extended ? encode_words(extended_words(0xABCDEFu, 0x21, 0x43, 21, 215))
+                   : encode_packet_chips(0x320A02u, 0x83, 0x40, 8, 0x0E, 0x0B, 7);
+      chips.insert(chips.end(), one.begin(), one.end());
+    }
+    chips.insert(chips.end(), 20, false);
+    const auto clean = chips_to_edges(chips, 2000);
+
+    std::mt19937 rng(7);
+    std::uniform_int_distribution<uint32_t> width(20, 80), percent(0, 99);
+    ProFlame2Decoder d;
+    unsigned packets = 0;
+    auto feed = [&](uint32_t t, bool level) {
+      if (d.ingest_edge(t, level) == ProFlame2Decoder::Status::kPacketReady) {
+        packets++;
+      }
+    };
+    for (size_t i = 0; i < clean.size(); i++) {
+      feed(clean[i].t_us, clean[i].level_after);
+      if (i + 1 < clean.size() && percent(rng) < 10) {
+        const uint32_t w = width(rng);
+        std::uniform_int_distribution<uint32_t> at(
+            10, clean[i + 1].t_us - clean[i].t_us - w - 10);
+        const uint32_t t = clean[i].t_us + at(rng);
+        feed(t, !clean[i].level_after);
+        feed(t + w, clean[i].level_after);
+      }
+    }
+    EXPECT(packets == 5, "extended=%d: %u of 5 copies decoded", extended, packets);
+  }
 }
 
 TEST(ecc_inversion_is_self_inverse) {
